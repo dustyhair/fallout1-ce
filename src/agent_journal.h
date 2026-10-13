@@ -122,6 +122,8 @@ struct AgentJournalWorldState {
         std::string text;
     };
     std::vector<SharedActivity> sharedActivity;
+    std::uint32_t localPlayerId = 0;
+    std::vector<AgentJournalActorState> players;
     AgentJournalActorState host;
     AgentJournalActorState guest;
     std::vector<AgentJournalInventoryItemState> localInventory;

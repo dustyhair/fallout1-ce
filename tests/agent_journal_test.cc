@@ -51,6 +51,17 @@ int main(int argc, char** argv)
     state.guest.entityId = 2;
     state.guest.name = "Max";
     state.guest.tile = 12346;
+    state.localPlayerId = 4;
+    state.players = { state.host, state.guest };
+    state.players[0].local = false;
+    for (std::uint32_t id = 3; id <= 4; ++id) {
+        auto player = state.guest;
+        player.playerId = id;
+        player.entityId = id;
+        player.name = "Player " + std::to_string(id);
+        player.local = id == 4;
+        state.players.push_back(player);
+    }
     fallout::AgentJournalCritterState enemy;
     enemy.entityId = 44;
     enemy.name = "Radscorpion";
@@ -126,6 +137,9 @@ int main(int argc, char** argv)
     passed = expect(lines.size() > 4
             && lines[4].find("\"event\":\"world_state\"") != std::string::npos
             && lines[4].find("\"tile\":12345") != std::string::npos
+            && lines[4].find("\"local_player_id\":4,\"players\":[") != std::string::npos
+            && lines[4].find("\"player_id\":4") != std::string::npos
+            && lines[4].find("Player 4") != std::string::npos
             && lines[4].find("\"local_inventory\":[{\"entity_id\":66") != std::string::npos
             && lines[4].find("\"quantity\":12") != std::string::npos
             && lines[4].find("\"visible_critters\":[{\"entity_id\":44") != std::string::npos

@@ -1,9 +1,12 @@
 #ifndef FALLOUT_MULTIPLAYER_NETWORK_RUNTIME_H_
 #define FALLOUT_MULTIPLAYER_NETWORK_RUNTIME_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include "multiplayer/character_lobby.h"
 #include "multiplayer/network_bootstrap.h"
@@ -21,6 +24,9 @@ bool networkRuntimeHost(std::uint16_t port = kDefaultMultiplayerPort);
 bool networkRuntimeJoin(const char* endpoint);
 void networkRuntimeDisconnect();
 NetworkLaunchMode networkRuntimeMode();
+std::size_t networkRuntimePlayerCount();
+bool networkRuntimeSetPlayerCount(std::size_t playerCount);
+const CharacterCreationSheet* networkRuntimeSheet(PlayerId playerId);
 bool networkRuntimeIsGuestReplica();
 PlayerId networkRuntimePresentedPlayerId();
 bool networkRuntimeConnected();
@@ -32,6 +38,8 @@ MultiplayerSaveError networkRuntimeCaptureSave(std::uint64_t generation,
     MultiplayerSaveSidecar& sidecar);
 bool networkRuntimeStageLoadedSave(const MultiplayerSaveSidecar& sidecar,
     Object* savedGuestActor);
+bool networkRuntimeStageLoadedSave(const MultiplayerSaveSidecar& sidecar,
+    const std::vector<std::pair<PlayerId, Object*>>& savedRemoteActors);
 void networkRuntimeEndHostSession();
 std::optional<int> networkRuntimePresentStory(StoryPresentationKind kind, int movie,
     std::uint32_t flags, const std::vector<int>& slides = {});

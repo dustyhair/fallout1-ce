@@ -10,6 +10,7 @@
 #include <limits>
 #include <map>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include "game/automap.h"
@@ -1630,6 +1631,7 @@ static int SaveSlot()
         long pos = db_ftell(flptr);
         SaveGameHandler* handler = master_save_list[index];
         if (handler(flptr) == -1) {
+            fprintf(stderr, "Native save write failed: handler=%d offset=%ld.\n", index, db_ftell(flptr));
             debug_printf("\nLOADSAVE: ** Error writing save function #%d data! **\n", index);
             db_fclose(flptr);
             if (RestoreSave() == 0) {
@@ -1755,6 +1757,7 @@ static int LoadSlot(int slot)
         long pos = db_ftell(flptr);
         LoadGameHandler* handler = master_load_list[index];
         if (handler(flptr) == -1) {
+            fprintf(stderr, "Native save load failed: handler=%d offset=%ld.\n", index, db_ftell(flptr));
             debug_printf("\nLOADSAVE: ** Error reading load function #%d data! **\n", index);
             int v12 = db_ftell(flptr);
             debug_printf("LOADSAVE: Load function #%d data size read: %d bytes.\n", index, db_ftell(flptr) - pos);
@@ -3204,7 +3207,7 @@ static void RemoveMultiplayerSidecar()
     compat_remove(path);
 }
 
-static void RemoveMultiplayerGuestObjectTemporary()
+static void RemoveMultiplayerObjectTemporary()
 {
     char path[COMPAT_MAX_PATH];
     MultiplayerSidecarPath(path, "MULTI.OBJ", false);
@@ -3217,7 +3220,7 @@ static bool SaveMultiplayerSidecar()
     bool networkSession = multiplayer::networkRuntimeHostWorldActive();
     if (!developerSession && !networkSession) {
         RemoveMultiplayerSidecar();
-        RemoveMultiplayerGuestObjectTemporary();
+        RemoveMultiplayerObjectTemporary();
         return true;
     }
 
@@ -3251,39 +3254,38 @@ static bool SaveMultiplayerSidecar()
     }
 
     MultiplayerSidecarPath(relativePath, "MULTI.OBJ", true);
-    RemoveMultiplayerGuestObjectTemporary();
-    multiplayer::SavedPlayerCharacter* guest = nullptr;
+    if (networkSession && sidecar.players.size() != multiplayer::networkRuntimePlayerCount()) return false;
     for (multiplayer::SavedPlayerCharacter& player : sidecar.players) {
-        if (player.playerId == multiplayer::kGuestPlayerId) guest = &player;
-    }
-    bool objectWritten = false;
-    if (developerSession) {
-        objectWritten = multiplayer::developerLocalSessionWriteGuestObject(
-            relativePath);
-    } else {
-        Object* actor = multiplayer::networkWorldPlayerActor(
-            multiplayer::kGuestPlayerId);
-        DB_FILE* stream = actor != nullptr
-            ? db_fopen(relativePath, "wb") : nullptr;
-        if (stream != nullptr) {
-            int savedFlags = actor->flags;
-            int savedSid = actor->sid;
-            actor->flags &= ~OBJECT_NO_SAVE;
-            actor->sid = -1;
-            int rc = obj_save_obj(stream, actor);
-            actor->flags = savedFlags;
-            actor->sid = savedSid;
-            objectWritten = db_fclose(stream) == 0 && rc == 0;
+        if (player.playerId == multiplayer::kHostPlayerId) continue;
+        RemoveMultiplayerObjectTemporary();
+        bool objectWritten = false;
+        if (developerSession) {
+            if (player.playerId != multiplayer::kGuestPlayerId) return false;
+            objectWritten = multiplayer::developerLocalSessionWriteGuestObject(relativePath);
+        } else {
+            Object* actor = multiplayer::networkWorldPlayerActor(player.playerId);
+            DB_FILE* stream = actor != nullptr ? db_fopen(relativePath, "wb") : nullptr;
+            if (stream != nullptr) {
+                int savedFlags = actor->flags;
+                int savedSid = actor->sid;
+                Object* savedWhoHitMe = actor->data.critter.combat.whoHitMe;
+                actor->flags &= ~OBJECT_NO_SAVE;
+                actor->sid = -1;
+                int rc = obj_save_obj(stream, actor);
+                actor->flags = savedFlags;
+                actor->sid = savedSid;
+                actor->data.critter.combat.whoHitMe = savedWhoHitMe;
+                objectWritten = db_fclose(stream) == 0 && rc == 0;
+            }
         }
+        bool capturedObject = objectWritten
+            && ReadSaveFile(relativePath, multiplayer::kMultiplayerSaveMaximumSize, player.objectData)
+            && !player.objectData.empty();
+        RemoveMultiplayerObjectTemporary();
+        if (!capturedObject) return false;
     }
-    bool capturedGuestObject = objectWritten
-        && guest != nullptr
-        && ReadSaveFile(relativePath, multiplayer::kMultiplayerSaveMaximumSize,
-            guest->objectData);
-    RemoveMultiplayerGuestObjectTemporary();
-    if (!capturedGuestObject || guest->objectData.empty()) {
-        return false;
-    }
+    if (networkSession && multiplayer::validateNativeMultiplayerSave(sidecar,
+            multiplayer::networkRuntimePlayerCount()) != multiplayer::MultiplayerSaveError::None) return false;
 
     std::vector<std::uint8_t> bytes;
     if (multiplayer::encodeMultiplayerSave(sidecar, bytes) != multiplayer::MultiplayerSaveError::None) {
@@ -3292,19 +3294,106 @@ static bool SaveMultiplayerSidecar()
     return PublishMultiplayerSidecar(bytes);
 }
 
+using SavedRemoteActors = std::vector<std::pair<multiplayer::PlayerId, Object*>>;
+
+static void FreeMultiplayerRemoteObjects(SavedRemoteActors& actors)
+{
+    for (const auto& actor : actors) obj_free_detached_tree(actor.second);
+    actors.clear();
+}
+
+static bool ValidateMultiplayerObjectTree(const Object* object,
+    std::unordered_set<int>& objectIds, std::unordered_set<int>& scriptIds,
+    std::size_t& itemCount)
+{
+    if (object->id < 0 || !objectIds.insert(object->id).second
+        || (object->sid != -1 && !scriptIds.insert(object->sid).second)) return false;
+    const Inventory& inventory = object->data.inventory;
+    for (int index = 0; index < inventory.length; index++) {
+        itemCount++;
+        if (!ValidateMultiplayerObjectTree(inventory.items[index].item, objectIds, scriptIds, itemCount)) return false;
+    }
+    return true;
+}
+
+static bool ReadMultiplayerRemoteObjects(const multiplayer::MultiplayerSaveSidecar& sidecar,
+    SavedRemoteActors& actors)
+{
+    actors.clear();
+    char relativePath[COMPAT_MAX_PATH];
+    MultiplayerSidecarPath(relativePath, "MULTI.OBJ", true);
+    std::unordered_set<int> objectIds;
+    std::unordered_set<int> scriptIds;
+    bool valid = true;
+    for (const auto& player : sidecar.players) {
+        if (player.playerId == multiplayer::kHostPlayerId) continue;
+        RemoveMultiplayerObjectTemporary();
+        valid = WriteSaveFile(relativePath, player.objectData);
+        Object* loaded = nullptr;
+        DB_FILE* stream = valid ? db_fopen(relativePath, "rb") : nullptr;
+        int rc = stream != nullptr ? obj_load_obj_detached(stream, &loaded) : -1;
+        valid = stream != nullptr && rc == 0 && loaded != nullptr
+            && loaded->pid == 0x1000000 && loaded->sid == -1
+            && hexGridTileIsValid(loaded->tile)
+            && db_ftell(stream) == db_filelength(stream);
+        if (stream != nullptr && db_fclose(stream) != 0) valid = false;
+        RemoveMultiplayerObjectTemporary();
+        if (valid) {
+            std::size_t itemCount = 0;
+            valid = ValidateMultiplayerObjectTree(loaded, objectIds, scriptIds, itemCount);
+            if (!valid) fprintf(stderr, "Multiplayer native object identity collision: player=%u.\n", player.playerId.value);
+            if (valid && sidecar.version >= 3) {
+                std::size_t savedItemCount = 0;
+                bool actorOwned = false;
+                for (const auto& ownership : sidecar.ownership) {
+                    if (ownership.ownerId != player.playerId) continue;
+                    if (ownership.entityId == player.actorId) actorOwned = true;
+                    else savedItemCount++;
+                }
+                valid = actorOwned && savedItemCount == itemCount;
+                if (!valid) fprintf(stderr, "Multiplayer native inventory metadata mismatch: player=%u actor_owned=%d saved_items=%zu native_items=%zu.\n",
+                    player.playerId.value, actorOwned ? 1 : 0, savedItemCount, itemCount);
+            }
+        }
+        if (!valid) {
+            fprintf(stderr, "Multiplayer native object preflight failed: player=%u read=%d pid=%d sid=%d tile=%d.\n",
+                player.playerId.value, rc, loaded != nullptr ? loaded->pid : -1,
+                loaded != nullptr ? loaded->sid : -1, loaded != nullptr ? loaded->tile : -1);
+            obj_free_detached_tree(loaded);
+            FreeMultiplayerRemoteObjects(actors);
+            return false;
+        }
+        actors.emplace_back(player.playerId, loaded);
+    }
+    return !actors.empty();
+}
+
 static bool ValidateNetworkSaveSidecar()
 {
     char relativePath[COMPAT_MAX_PATH];
     MultiplayerSidecarPath(relativePath, "MULTI.DAT", true);
     std::vector<std::uint8_t> bytes;
-    if (!ReadSaveFile(relativePath, multiplayer::kMultiplayerSaveMaximumSize, bytes)) return false;
+    if (!ReadSaveFile(relativePath, multiplayer::kMultiplayerSaveMaximumSize, bytes)) {
+        fprintf(stderr, "Multiplayer save preflight failed: sidecar file unavailable.\n");
+        return false;
+    }
     auto decoded = multiplayer::decodeMultiplayerSave(bytes);
     std::uint64_t digest = 0;
-    if (!decoded || !DigestSaveDat(digest) || decoded.sidecar.saveDatDigest != digest) return false;
-    for (const auto& player : decoded.sidecar.players) {
-        if (player.playerId == multiplayer::kGuestPlayerId) return !player.objectData.empty();
+    auto rosterError = decoded ? multiplayer::validateNativeMultiplayerSave(decoded.sidecar,
+        multiplayer::networkRuntimePlayerCount()) : decoded.error;
+    if (!decoded || !DigestSaveDat(digest) || decoded.sidecar.saveDatDigest != digest
+        || rosterError != multiplayer::MultiplayerSaveError::None) {
+        fprintf(stderr, "Multiplayer save preflight failed: codec=%d roster=%d players=%zu/%zu digest=%llu/%llu.\n",
+            static_cast<int>(decoded.error), static_cast<int>(rosterError), decoded.sidecar.players.size(),
+            multiplayer::networkRuntimePlayerCount(), static_cast<unsigned long long>(decoded.sidecar.saveDatDigest),
+            static_cast<unsigned long long>(digest));
+        return false;
     }
-    return false;
+    // Parse every remote tree before SAVE.DAT loaders reset the current game.
+    SavedRemoteActors actors;
+    bool valid = ReadMultiplayerRemoteObjects(decoded.sidecar, actors);
+    FreeMultiplayerRemoteObjects(actors);
+    return valid;
 }
 
 static bool LoadMultiplayerSidecar()
@@ -3336,35 +3425,26 @@ static bool LoadMultiplayerSidecar()
     for (const multiplayer::SavedPlayerCharacter& player : decoded.sidecar.players) {
         if (player.playerId == multiplayer::kGuestPlayerId) guest = &player;
     }
-    Object* loadedGuest = nullptr;
-    if (valid && guest != nullptr && !guest->objectData.empty()) {
+    SavedRemoteActors loadedActors;
+    if (valid && networkSession) {
+        valid = multiplayer::validateNativeMultiplayerSave(decoded.sidecar, multiplayer::networkRuntimePlayerCount())
+                == multiplayer::MultiplayerSaveError::None
+            && ReadMultiplayerRemoteObjects(decoded.sidecar, loadedActors);
+    } else if (valid && guest != nullptr && !guest->objectData.empty()) {
         MultiplayerSidecarPath(relativePath, "MULTI.OBJ", true);
-        RemoveMultiplayerGuestObjectTemporary();
+        RemoveMultiplayerObjectTemporary();
         valid = WriteSaveFile(relativePath, guest->objectData);
-        if (valid && developerSession) {
+        if (valid) {
             valid = multiplayer::developerLocalSessionStageLoadedGuestObject(relativePath);
-        } else if (valid) {
-            DB_FILE* stream = db_fopen(relativePath, "rb");
-            int rc = stream != nullptr
-                ? obj_load_obj(stream, &loadedGuest, -1, nullptr) : -1;
-            valid = stream != nullptr
-                && rc == 0
-                && loadedGuest != nullptr
-                && PID_TYPE(loadedGuest->pid) == OBJ_TYPE_CRITTER
-                && db_ftell(stream) == db_filelength(stream);
-            if (stream != nullptr) db_fclose(stream);
         }
-        RemoveMultiplayerGuestObjectTemporary();
+        RemoveMultiplayerObjectTemporary();
     }
     bool staged = valid && (developerSession
             ? multiplayer::developerLocalSessionStageLoadedSave(decoded.sidecar)
             : multiplayer::networkRuntimeStageLoadedSave(decoded.sidecar,
-                  loadedGuest));
+                  loadedActors));
     if (!staged) {
-        if (loadedGuest != nullptr) {
-            loadedGuest->flags &= ~OBJECT_NO_REMOVE;
-            obj_erase_object(loadedGuest, nullptr);
-        }
+        FreeMultiplayerRemoteObjects(loadedActors);
         debug_printf("LOADSAVE: Multiplayer sidecar is corrupt or does not match SAVE.DAT.\n");
         if (developerSession) {
             multiplayer::developerLocalSessionRejectLoadedSave();
@@ -3478,7 +3558,10 @@ static bool LoadMultiplayerGameFromDirectory(bool recovery, int slot)
     SaveDirectoryPath(gmpath, true, true);
     strcat(gmpath, "SAVE.DAT");
     flptr = db_fopen(gmpath, "rb");
-    bool loaded = flptr != nullptr && LoadHeader(slot_cursor) == 0;
+    int headerResult = flptr != nullptr ? LoadHeader(slot_cursor) : -1;
+    bool loaded = flptr != nullptr && headerResult == 0;
+    if (!loaded) fprintf(stderr, "Multiplayer native save header failed: file=%s opened=%d header=%d.\n",
+        gmpath, flptr != nullptr ? 1 : 0, headerResult);
     if (flptr != nullptr) {
         db_fclose(flptr);
         flptr = nullptr;

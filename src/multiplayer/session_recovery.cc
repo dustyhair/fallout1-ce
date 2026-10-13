@@ -27,7 +27,7 @@ std::optional<std::size_t> encodedEventSize(const GameEvent& event)
 
 bool isPlayerSlot(PlayerId playerId)
 {
-    return playerId == kHostPlayerId || playerId == kGuestPlayerId;
+    return isSessionPlayerId(playerId);
 }
 
 } // namespace

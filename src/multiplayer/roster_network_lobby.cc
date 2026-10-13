@@ -298,6 +298,7 @@ void RosterNetworkLobby::handlePacket(PlayerId senderId, const Packet& packet)
 
 void RosterNetworkLobby::poll()
 {
+    if (_startRequested) return;
     if (_state != NetworkLobbyState::Waiting && _state != NetworkLobbyState::Ready) return;
     for (std::size_t index = 0; index < _playerCount; index++) {
         Peer& peer = _peers[index];
@@ -312,6 +313,7 @@ void RosterNetworkLobby::poll()
             auto packet = peer.transport->receive();
             if (!packet.has_value()) break;
             handlePacket(PlayerId { static_cast<std::uint32_t>(index + 1) }, *packet);
+            if (_startRequested) return;
             if (_state != NetworkLobbyState::Waiting && _state != NetworkLobbyState::Ready) return;
         }
     }
@@ -321,6 +323,14 @@ std::unique_ptr<Transport> RosterNetworkLobby::takeTransport(PlayerId playerId)
 {
     if (!_startRequested || _state != NetworkLobbyState::Ready || !contains(playerId)) return nullptr;
     return std::move(_peers[playerId.value - 1].transport);
+}
+
+std::optional<NetworkPeerStream> RosterNetworkLobby::takePeerStream(PlayerId playerId)
+{
+    if (!_startRequested || _state != NetworkLobbyState::Ready || !contains(playerId)) return std::nullopt;
+    Peer& peer = _peers[playerId.value - 1];
+    if (peer.transport == nullptr) return std::nullopt;
+    return NetworkPeerStream { playerId, std::move(peer.transport), peer.nextSend, peer.nextReceive };
 }
 
 void RosterNetworkLobby::fail(NetworkLobbyError error)

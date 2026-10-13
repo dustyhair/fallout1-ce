@@ -243,6 +243,145 @@ void testWelcomeBoundsAndTwoPlayerDefault()
         "native guest preserves explicit two-player bound");
 }
 
+HandshakeMessage receiveHandshake(HostRosterBootstrap& host, Transport& guest)
+{
+    std::optional<Packet> packet;
+    expect(runUntil([&] { host.poll(); packet = guest.receive(); }, [&] { return packet.has_value(); }),
+        "reconnect handshake response arrives");
+    auto envelope = decodeEnvelope(*packet);
+    expect(envelope && envelope.envelope.sequence == 1, "reconnect response preserves handshake envelope boundary");
+    auto decoded = decodeHandshakeMessage(envelope.envelope);
+    expect(static_cast<bool>(decoded), "reconnect response decodes");
+    return decoded.message;
+}
+
+void testPinnedPerPeerReconnect()
+{
+    HostRosterBootstrap host;
+    expect(host.start(0, kDigest, kSession), "reconnect roster fixture listens");
+    NetworkLaunchOptions options;
+    options.mode = NetworkLaunchMode::Join;
+    options.address = "127.0.0.1";
+    options.port = host.port();
+    options.expectedHostIdentity = host.identity();
+    std::array<NetworkBootstrap, 3> guests;
+    std::vector<HostRosterPeerConnection> hostStreams;
+    for (auto& guest : guests) {
+        expect(guest.start(options, kDigest, {}, 5000, 4), "reconnect roster guest begins admission");
+        expect(runUntil([&] { host.poll(); guest.poll(); },
+                   [&] { return guest.state() == NetworkBootstrapState::Connected; }),
+            "reconnect roster guest finishes admission");
+        auto peer = host.takePeer(guest.localPlayerId());
+        expect(peer.has_value(), "reconnect fixture hands off original stream");
+        hostStreams.push_back(std::move(*peer));
+    }
+    expect(host.setLatestEvent(EventSequence { 9 }), "host supplies current authority cursor");
+    expect(!host.setLatestEvent(EventSequence { 8 }), "authority cursor cannot move backward");
+
+    auto liveSlot = connectTls(host);
+    expect(liveSlot->send(handshakePacket(ReconnectHello { kSession, PlayerId { 4 }, guests[2].reconnectToken(), EventSequence { 7 } }))
+            == TransportSendResult::Sent,
+        "live slot credential sends reconnect request");
+    auto response = receiveHandshake(host, *liveSlot);
+    auto rejected = std::get_if<HandshakeRejected>(&response);
+    expect(rejected != nullptr && rejected->reason == HandshakeRejection::InvalidReconnect,
+        "a valid credential cannot replace a live reserved stream");
+    liveSlot->close();
+
+    hostStreams[2].transport->close();
+    guests[2].stop();
+    expect(host.markPeerDisconnected(PlayerId { 4 }), "gameplay explicitly opens disconnected fourth slot for recovery");
+    auto wrongCredential = connectTls(host);
+    expect(wrongCredential->send(handshakePacket(ReconnectHello { kSession, PlayerId { 4 }, guests[1].reconnectToken(), EventSequence { 7 } }))
+            == TransportSendResult::Sent,
+        "other guest attempts credential substitution");
+    response = receiveHandshake(host, *wrongCredential);
+    rejected = std::get_if<HandshakeRejected>(&response);
+    expect(rejected != nullptr && rejected->reason == HandshakeRejection::InvalidReconnect,
+        "third player's credential cannot recover fourth player's slot");
+    wrongCredential->close();
+
+    const ReconnectToken credential = hostStreams[2].reconnectToken;
+    auto futureCursor = connectTls(host);
+    expect(futureCursor->send(handshakePacket(ReconnectHello { kSession, PlayerId { 4 }, credential, EventSequence { 10 } }))
+            == TransportSendResult::Sent,
+        "future cursor reconnect fixture sends");
+    response = receiveHandshake(host, *futureCursor);
+    rejected = std::get_if<HandshakeRejected>(&response);
+    expect(rejected != nullptr && rejected->reason == HandshakeRejection::InvalidReconnect,
+        "valid credential cannot claim unproduced authority events");
+    futureCursor->close();
+
+    auto resumed = connectTls(host);
+    expect(resumed->send(handshakePacket(ReconnectHello { kSession, PlayerId { 4 }, credential, EventSequence { 7 } }))
+            == TransportSendResult::Sent,
+        "fourth slot sends valid reconnect credential");
+    response = receiveHandshake(host, *resumed);
+    auto welcome = std::get_if<ReconnectWelcome>(&response);
+    expect(welcome != nullptr && welcome->sessionId == kSession && welcome->latestEvent.value == 9,
+        "valid fourth slot gets canonical authority boundary");
+    auto accepted = host.takeReconnectPeer();
+    expect(accepted.has_value() && accepted->playerId == PlayerId { 4 }
+            && accepted->lastAppliedEvent.value == 7 && accepted->hostIdentity == *options.expectedHostIdentity
+            && resumed->peerIdentity() == options.expectedHostIdentity
+            && reconnectTokensEqual(accepted->reconnectToken, credential),
+        "reconnect handoff preserves slot, credential, cursor and pinned host identity");
+    expect(!host.takeReconnectPeer().has_value(), "reconnected stream hands off once");
+    expect(hostStreams[0].transport->isConnected() && hostStreams[1].transport->isConnected()
+            && host.peers().size() == 3,
+        "fourth slot recovery preserves other live streams and reserved roster");
+    expect(accepted->transport->send(Packet { 4, 9 }) == TransportSendResult::Sent,
+        "reconnected fourth slot has an independent working stream");
+    std::optional<Packet> application;
+    expect(runUntil([&] { accepted->transport->poll(); application = resumed->receive(); },
+               [&] { return application.has_value(); }) && *application == Packet({ 4, 9 }),
+        "reconnected fourth slot carries application packets");
+}
+
+void testThreePlayerCapacityAndReconnect()
+{
+    HostRosterBootstrap host;
+    expect(!host.start(0, kDigest, kSession, 5000, 5), "host refuses more than four total players");
+    expect(host.start(0, kDigest, kSession, 5000, 3), "three-player host starts with two guest slots");
+    NetworkLaunchOptions options;
+    options.mode = NetworkLaunchMode::Join;
+    options.address = "127.0.0.1";
+    options.port = host.port();
+    options.expectedHostIdentity = host.identity();
+    std::array<NetworkBootstrap, 2> guests;
+    for (std::size_t index = 0; index < guests.size(); index++) {
+        expect(guests[index].start(options, kDigest, {}, 5000, 3), "guest joins explicit three-player bound");
+        expect(runUntil([&] { host.poll(); guests[index].poll(); },
+                   [&] { return guests[index].state() == NetworkBootstrapState::Connected; }),
+            "three-player roster guest finishes admission");
+        expect(guests[index].localPlayerId().value == index + 2, "three-player admission assigns only IDs two and three");
+    }
+    NetworkBootstrap extra;
+    expect(extra.start(options, kDigest, {}, 5000, 3), "third guest reaches bounded three-player host");
+    expect(runUntil([&] { host.poll(); extra.poll(); },
+               [&] { return extra.state() == NetworkBootstrapState::Rejected; }),
+        "three-player host rejects an extra guest");
+    expect(extra.rejection() == HandshakeRejection::SessionFull && host.peers().size() == 2,
+        "configured player limit controls actual reserved roster capacity");
+    extra.stop();
+    auto peer = host.takePeer(PlayerId { 3 });
+    expect(peer.has_value(), "third player's original stream hands off");
+    peer->transport->close();
+    guests[1].stop();
+    expect(host.markPeerDisconnected(PlayerId { 3 }) && host.setLatestEvent(EventSequence { 1 }),
+        "third slot can reconnect inside configured three-player session");
+    auto resumed = connectTls(host);
+    expect(resumed->send(handshakePacket(ReconnectHello { kSession, PlayerId { 3 }, peer->reconnectToken, {} }))
+            == TransportSendResult::Sent,
+        "third player sends valid reconnect credential");
+    auto response = receiveHandshake(host, *resumed);
+    expect(std::holds_alternative<ReconnectWelcome>(response), "third player reconnect handshake welcomes");
+    auto accepted = host.takeReconnectPeer();
+    expect(accepted.has_value() && accepted->playerId == PlayerId { 3 }
+            && accepted->hostIdentity == *host.identity() && host.peers().size() == 2,
+        "third-slot recovery preserves configured capacity and host identity");
+}
+
 } // namespace
 
 int main()
@@ -254,6 +393,8 @@ int main()
         testMalformedPeerAndReconnect();
         testHostIdentityMismatch();
         testWelcomeBoundsAndTwoPlayerDefault();
+        testPinnedPerPeerReconnect();
+        testThreePlayerCapacityAndReconnect();
         std::cout << "Host roster bootstrap tests passed\n";
         return 0;
     } catch (const std::exception& error) {

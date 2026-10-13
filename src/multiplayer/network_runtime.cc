@@ -62,6 +62,8 @@
 #include "multiplayer/local_player_context.h"
 #include "multiplayer/network_bootstrap.h"
 #include "multiplayer/network_lobby.h"
+#include "multiplayer/host_roster_bootstrap.h"
+#include "multiplayer/roster_network_lobby.h"
 #include "multiplayer/network_world.h"
 #include "multiplayer/protocol.h"
 #include "plib/color/color.h"
@@ -82,11 +84,26 @@ namespace {
 NetworkLaunchOptions launchOptions;
 NetworkBootstrap bootstrap;
 NetworkLobby lobby;
+HostRosterBootstrap rosterBootstrap;
+RosterNetworkLobby rosterLobby;
+std::size_t configuredPlayers = 2;
+bool rosterPregameStarted = false;
+bool rosterGameplayStarted = false;
+bool smokeNativeRoster = false;
+bool smokeNativeRosterTravel = false;
+bool smokeRosterSave = false;
+bool smokeRosterReconnect = false;
+bool smokeRosterCombat = false;
+bool smokeRosterRest = false;
+int smokeRosterSavedSlot = -1;
+std::vector<CharacterCreationSheet> rosterSheets;
+std::vector<PlayerId> rosterSmokeFacedPlayers;
+std::vector<PlayerId> rosterSmokeReconnectedPlayers;
 ReconnectTokenRegistry reconnectTokens;
 NetworkBootstrapState reportedState = NetworkBootstrapState::Disabled;
 std::optional<CharacterCreationSheet> pendingLocalSheet;
 std::optional<MultiplayerSaveSidecar> pendingLoadedSave;
-Object* pendingLoadedGuestActor = nullptr;
+std::vector<std::pair<PlayerId, Object*>> pendingLoadedRemoteActors;
 std::string runtimeStatus;
 bool backgroundProcessRegistered = false;
 bool lobbyStarted = false;
@@ -184,6 +201,7 @@ bool smokeNativeStoryReconnect = false;
 bool smokeNativeStoryReconnectRequested = false;
 bool smokeNativeStoryMissing = false;
 bool storyPlaying = false;
+const WorldSnapshot* stableStoryCheckpoint = nullptr;
 bool storyFailed = false;
 std::uint64_t playedStoryRevision = 0;
 std::uint64_t storyCompletionSent = 0;
@@ -346,6 +364,7 @@ bool isAuthorityProbedSmokeScenario()
 
 int lastSentLocalRotation = -1;
 std::optional<EventSequence> pendingRecoveryRequest;
+std::optional<PeerRecoveryRequest> pendingRosterRecoveryRequest;
 std::unique_ptr<Transport> reconnectTransport;
 std::chrono::steady_clock::time_point reconnectDeadline;
 std::chrono::steady_clock::time_point nextReconnectAttempt;
@@ -520,11 +539,8 @@ std::optional<EntityId> pendingLocalExitGrid;
 void discardPendingLoadedSave()
 {
     pendingLoadedSave.reset();
-    if (pendingLoadedGuestActor != nullptr) {
-        pendingLoadedGuestActor->flags &= ~OBJECT_NO_REMOVE;
-        obj_erase_object(pendingLoadedGuestActor, nullptr);
-        pendingLoadedGuestActor = nullptr;
-    }
+    for (const auto& entry : pendingLoadedRemoteActors) obj_free_detached_tree(entry.second);
+    pendingLoadedRemoteActors.clear();
 }
 
 constexpr std::uint64_t kFnvOffsetBasis = 14695981039346656037ULL;
@@ -534,7 +550,7 @@ void continuePendingLocalItemDrop(const ItemDroppedEvent& drop)
 {
     if (launchOptions.mode != NetworkLaunchMode::Join
         || !pendingLocalItemDrop.has_value()
-        || drop.actorId != EntityId { kGuestPlayerId.value }
+        || drop.actorId != networkWorldFindEntity(localPlayerActor()).value_or(EntityId {})
         || drop.sourceId != pendingLocalItemDrop->sourceId
         || (isValid(pendingLocalItemDrop->currentItemId)
             && drop.itemId != pendingLocalItemDrop->currentItemId)
@@ -633,6 +649,11 @@ std::uint64_t compatibilityDigest()
     hashUInt64(digest, kGameplayWireVersion);
     hashUInt64(digest, kNetworkLobbyVersion);
     hashUInt64(digest, kSnapshotVersion);
+    if (configuredPlayers > 2) {
+        hashString(digest, "fallout-ce-roster-session");
+        hashUInt64(digest, configuredPlayers);
+        hashUInt64(digest, kRosterNetworkLobbyVersion);
+    }
     hashString(digest, language);
     hashUInt64(digest, static_cast<std::uint64_t>(gameDifficulty));
     hashUInt64(digest, static_cast<std::uint64_t>(combatDifficulty));
@@ -720,15 +741,7 @@ std::string playerLabel(PlayerId playerId)
 
 const CharacterCreationSheet* playerSheet(PlayerId playerId)
 {
-    const CharacterCreationSheet* local = lobby.localSheet();
-    if (local != nullptr && local->playerId == playerId) {
-        return local;
-    }
-    const CharacterCreationSheet* peer = lobby.peerSheet();
-    if (peer != nullptr && peer->playerId == playerId) {
-        return peer;
-    }
-    return nullptr;
+    return networkRuntimeSheet(playerId);
 }
 
 std::string trimmedChatText(const char* input)
@@ -835,7 +848,7 @@ bool isOnScreen(const Rect& bounds)
         && bounds.uly < screenGetHeight();
 }
 
-std::string critterDisposition(Object* critter, Object* localActor, Object* hostActor, Object* guestActor)
+std::string critterDisposition(Object* critter, Object* localActor)
 {
     if (critter_is_dead(critter)) {
         return "dead";
@@ -846,24 +859,21 @@ std::string critterDisposition(Object* critter, Object* localActor, Object* host
     }
 
     Object* whoHitCritter = critter->data.critter.combat.whoHitMe;
-    bool attackedByPlayer = whoHitCritter == hostActor || whoHitCritter == guestActor;
+    bool attackedByPlayer = playerStateForActor(whoHitCritter) != nullptr;
     auto wasAttackedByCritterTeam = [&](Object* player) {
         Object* attacker = player != nullptr ? player->data.critter.combat.whoHitMe : nullptr;
         return attacker != nullptr
             && attacker->data.critter.combat.team == critter->data.critter.combat.team;
     };
-    if (attackedByPlayer
-        || wasAttackedByCritterTeam(hostActor)
-        || wasAttackedByCritterTeam(guestActor)
-        || combat_is_critter_involved(critter)) {
+    bool playerAttacked = false;
+    for (PlayerId id : networkWorldPlayerIds()) playerAttacked = playerAttacked || wasAttackedByCritterTeam(networkWorldPlayerActor(id));
+    if (attackedByPlayer || playerAttacked || combat_is_critter_involved(critter)) {
         return "hostile";
     }
     return "neutral";
 }
 
-std::vector<AgentJournalCritterState> visibleCritterJournalStates(Object* localActor,
-    Object* hostActor,
-    Object* guestActor)
+std::vector<AgentJournalCritterState> visibleCritterJournalStates(Object* localActor)
 {
     std::vector<AgentJournalCritterState> states;
     Object** critters = nullptr;
@@ -871,8 +881,7 @@ std::vector<AgentJournalCritterState> visibleCritterJournalStates(Object* localA
     for (int index = 0; index < critterCount; index++) {
         Object* critter = critters[index];
         if (critter == nullptr
-            || critter == hostActor
-            || critter == guestActor
+            || playerStateForActor(critter) != nullptr
             || critter->tile < 0
             || (critter->flags & OBJECT_HIDDEN) != 0) {
             continue;
@@ -890,7 +899,7 @@ std::vector<AgentJournalCritterState> visibleCritterJournalStates(Object* localA
         state.pid = critter->pid;
         const char* name = object_name(critter);
         state.name = name != nullptr ? name : "";
-        state.disposition = critterDisposition(critter, localActor, hostActor, guestActor);
+        state.disposition = critterDisposition(critter, localActor);
         state.team = critter->data.critter.combat.team;
         state.tile = critter->tile;
         state.elevation = critter->elevation;
@@ -1121,11 +1130,13 @@ void reportAgentWorldState()
                 : "world_outcome",
             entry.subject, entry.value, entry.text });
     }
-    state.host = actorJournalState(kHostPlayerId, hostIsLocal);
-    state.guest = actorJournalState(kGuestPlayerId, !hostIsLocal);
-    Object* hostActor = networkWorldPlayerActor(kHostPlayerId);
-    Object* guestActor = networkWorldPlayerActor(kGuestPlayerId);
-    Object* localActor = hostIsLocal ? hostActor : guestActor;
+    state.localPlayerId = networkRuntimePresentedPlayerId().value;
+    for (PlayerId id : networkWorldPlayerIds()) {
+        state.players.push_back(actorJournalState(id, id.value == state.localPlayerId));
+    }
+    state.host = actorJournalState(kHostPlayerId, state.localPlayerId == kHostPlayerId.value);
+    state.guest = actorJournalState(kGuestPlayerId, state.localPlayerId == kGuestPlayerId.value);
+    Object* localActor = networkWorldPlayerActor(networkRuntimePresentedPlayerId());
     if (localActor != nullptr) {
         state.localInventory = localInventoryJournalStates(localActor);
         std::vector<Object*> holders { localActor };
@@ -1142,7 +1153,7 @@ void reportAgentWorldState()
                     holders.push_back(item);
             }
         }
-        state.visibleCritters = visibleCritterJournalStates(localActor, hostActor, guestActor);
+        state.visibleCritters = visibleCritterJournalStates(localActor);
         state.visibleInteractables = visibleInteractableJournalStates(localActor);
     }
     agentJournalWriteWorldState(state);
@@ -1151,6 +1162,24 @@ void reportAgentWorldState()
 void reportLobbyStatus()
 {
     if (snapshotCapacityFailed()) return;
+    if (configuredPlayers > 2 && !rosterGameplayStarted) {
+        std::size_t submitted = 0;
+        for (std::uint32_t id = 1; id <= configuredPlayers; ++id) {
+            if (rosterLobby.sheet(PlayerId { id }) != nullptr) ++submitted;
+        }
+        if (rosterLobby.state() == NetworkLobbyState::Failed || rosterLobby.state() == NetworkLobbyState::Disconnected) {
+            setStatus(std::string("MULTIPLAYER ROSTER LOBBY FAILED: ") + networkLobbyErrorMessage(rosterLobby.error()));
+        } else if (rosterLobby.state() == NetworkLobbyState::Ready) {
+            setStatus("MULTIPLAYER LOBBY READY: " + std::to_string(configuredPlayers) + " PLAYERS");
+        } else {
+            setStatus("MULTIPLAYER: " + std::to_string(submitted) + "/" + std::to_string(configuredPlayers) + " CHARACTERS READY");
+        }
+        return;
+    }
+    if (configuredPlayers > 2) {
+        setStatus("MULTIPLAYER GAME STARTED: " + std::to_string(configuredPlayers) + " PLAYERS");
+        return;
+    }
     NetworkLobbyState state = lobby.state();
     const CharacterCreationSheet* local = lobby.localSheet();
     const CharacterCreationSheet* peer = lobby.peerSheet();
@@ -1161,7 +1190,9 @@ void reportLobbyStatus()
         } else if (local == nullptr && peer != nullptr) {
             setStatus("MULTIPLAYER: OTHER PLAYER READY, CHOOSE NEW GAME");
         } else {
-            setStatus("MULTIPLAYER CONNECTED: BOTH PLAYERS CHOOSE NEW GAME");
+            setStatus(configuredPlayers > 2
+            ? "MULTIPLAYER CONNECTED: ALL PLAYERS CHOOSE NEW GAME"
+            : "MULTIPLAYER CONNECTED: BOTH PLAYERS CHOOSE NEW GAME");
         }
     } else if (state == NetworkLobbyState::Ready && local != nullptr && peer != nullptr) {
         const CharacterCreationSheet* host = local->playerId == kHostPlayerId ? local : peer;
@@ -1221,6 +1252,27 @@ void discardReconnectTransport()
 
 void pollReconnect()
 {
+    if (configuredPlayers > 2 && launchOptions.mode == NetworkLaunchMode::Host) {
+        rosterBootstrap.setLatestEvent(lobby.latestAuthoritativeEvent());
+        for (PlayerId id : networkWorldPlayerIds()) {
+            if (id != kHostPlayerId && !lobby.peerConnected(id)) rosterBootstrap.markPeerDisconnected(id);
+        }
+        rosterBootstrap.poll();
+        while (auto peer = rosterBootstrap.takeReconnectPeer()) {
+            PlayerId id = peer->playerId;
+            EventSequence boundary = peer->lastAppliedEvent;
+            if (!lobby.reattachPeerTransport(NetworkPeerStream { id, std::move(peer->transport), 2, 2 })
+                || !lobby.queueRecovery(id, boundary)) {
+                debug_printf("Multiplayer peer reconnect could not be attached.\n");
+            } else {
+                if (std::find(rosterSmokeReconnectedPlayers.begin(), rosterSmokeReconnectedPlayers.end(), id)
+                    == rosterSmokeReconnectedPlayers.end()) rosterSmokeReconnectedPlayers.push_back(id);
+                std::fprintf(stderr, "MULTIPLAYER_ROSTER_RECONNECTED player=%u boundary=%llu\n", id.value,
+                    static_cast<unsigned long long>(boundary.value));
+            }
+        }
+        return;
+    }
     if (lobby.state() != NetworkLobbyState::Disconnected) {
         discardReconnectTransport();
         return;
@@ -1292,7 +1344,7 @@ void pollReconnect()
         reconnectLastApplied = lobby.lastAppliedEvent();
         reconnectDeadline = now + std::chrono::seconds(5);
         if (!sendReconnectHandshake(*reconnectTransport,
-                ReconnectHello { bootstrap.sessionId(), kGuestPlayerId,
+                ReconnectHello { bootstrap.sessionId(), networkRuntimePresentedPlayerId(),
                     bootstrap.reconnectToken(), reconnectLastApplied })) {
             discardReconnectTransport();
             nextReconnectAttempt = now + std::chrono::milliseconds(500);
@@ -1317,6 +1369,50 @@ void pollReconnect()
     setStatus("MULTIPLAYER: RECONNECTED, RESYNCHRONIZING");
 }
 
+bool confirmEndingAndDrain(std::uint32_t revision)
+{
+    if (!lobby.confirmSessionEndingApplied(revision)) return false;
+
+    // TLS accepts queued frames before the socket has written them. Terminal
+    // presentation may return straight into process shutdown, so give this last
+    // acknowledgement a bounded transport pump before the guest can exit.
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(250);
+    while (lobby.state() == NetworkLobbyState::Ready
+        && std::chrono::steady_clock::now() < deadline) {
+        lobby.poll();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+void pumpStableStoryRecovery()
+{
+    if (configuredPlayers <= 2 || !storyPlaying || launchOptions.mode != NetworkLaunchMode::Host
+        || stableStoryCheckpoint == nullptr) return;
+
+    // A movie can run inside an attack script before the command returns.
+    // Reconnect from the complete state captured at the presentation boundary,
+    // without executing queued gameplay or capturing unfinished combat effects.
+    pollReconnect();
+    if (stableStoryCheckpoint->lastIncludedEvent != lobby.latestAuthoritativeEvent()) return;
+    for (std::size_t handled = 0; handled + 1 < configuredPlayers; handled++) {
+        if (!pendingRosterRecoveryRequest.has_value())
+            pendingRosterRecoveryRequest = lobby.takePeerRecoveryRequest();
+        if (!pendingRosterRecoveryRequest.has_value()) break;
+        if (!lobby.peerConnected(pendingRosterRecoveryRequest->playerId)) {
+            pendingRosterRecoveryRequest.reset();
+            continue;
+        }
+        WorldSnapshot recovery = *stableStoryCheckpoint;
+        recovery.story = networkWorldStory();
+        bool sent = lobby.sendRecovery(pendingRosterRecoveryRequest->playerId,
+            pendingRosterRecoveryRequest->lastApplied, recovery);
+        if (sent || !lobby.peerConnected(pendingRosterRecoveryRequest->playerId))
+            pendingRosterRecoveryRequest.reset();
+        if (!sent) break;
+    }
+}
+
 bool startLobby()
 {
     std::unique_ptr<Transport> transport = bootstrap.takeTransport();
@@ -1336,6 +1432,74 @@ bool startLobby()
     return true;
 }
 
+void reportState();
+
+void pollRosterPregame()
+{
+    if (rosterGameplayStarted) return;
+    if (launchOptions.mode == NetworkLaunchMode::Host) {
+        rosterBootstrap.poll();
+        for (const auto& admitted : rosterBootstrap.peers()) {
+            if (!admitted.transportAvailable) continue;
+            auto peer = rosterBootstrap.takePeer(admitted.playerId);
+            if (!peer.has_value()) continue;
+            if (reconnectTokens.install(peer->playerId, peer->reconnectToken) != ReconnectTokenError::None
+                || !rosterLobby.attachPeer(peer->playerId, std::move(peer->transport))) {
+                setStatus("MULTIPLAYER ROSTER LOBBY FAILED: PEER HANDOFF");
+                rosterLobby.stop();
+                return;
+            }
+        }
+    } else {
+        bootstrap.poll();
+        if (!rosterPregameStarted && bootstrap.state() == NetworkBootstrapState::Connected) {
+            rosterPregameStarted = rosterLobby.startGuest(bootstrap.sessionId(), bootstrap.localPlayerId(),
+                configuredPlayers, bootstrap.takeTransport());
+        }
+        if (!rosterPregameStarted) {
+            reportState();
+            return;
+        }
+    }
+    if (pendingLocalSheet.has_value() && rosterLobby.sheet(networkRuntimePresentedPlayerId()) == nullptr
+        && rosterLobby.state() == NetworkLobbyState::Waiting) {
+        pendingLocalSheet->playerId = networkRuntimePresentedPlayerId();
+        auto error = rosterLobby.submitLocalSheet(*pendingLocalSheet);
+        if (error != CharacterLobbyError::None) {
+            setStatus(std::string("MULTIPLAYER CHARACTER REJECTED: ") + characterLobbyErrorMessage(error));
+            return;
+        }
+    }
+    rosterLobby.poll();
+    reportLobbyStatus();
+    if (!rosterLobby.startRequested()) return;
+    rosterSheets.clear();
+    for (std::uint32_t id = 1; id <= configuredPlayers; ++id) {
+        const auto* accepted = rosterLobby.sheet(PlayerId { id });
+        if (accepted == nullptr) {
+            setStatus("MULTIPLAYER ROSTER LOBBY FAILED: INCOMPLETE ROSTER");
+            return;
+        }
+        rosterSheets.push_back(*accepted);
+    }
+    bool started = false;
+    if (launchOptions.mode == NetworkLaunchMode::Host) {
+        std::vector<NetworkPeerStream> streams;
+        for (std::uint32_t id = 2; id <= configuredPlayers; ++id) {
+            auto stream = rosterLobby.takePeerStream(PlayerId { id });
+            if (!stream.has_value()) return;
+            streams.push_back(std::move(*stream));
+        }
+        started = lobby.startRosterHost(rosterBootstrap.sessionId(), rosterSheets, std::move(streams));
+    } else {
+        auto stream = rosterLobby.takePeerStream(kHostPlayerId);
+        started = stream.has_value() && lobby.startRosterGuest(bootstrap.sessionId(), bootstrap.localPlayerId(),
+            rosterSheets, std::move(*stream));
+    }
+    rosterGameplayStarted = lobbyStarted = started;
+    if (!started) setStatus("MULTIPLAYER ROSTER GAMEPLAY FAILED: STREAM HANDOFF");
+}
+
 void reportState()
 {
     NetworkBootstrapState state = bootstrap.state();
@@ -1346,7 +1510,9 @@ void reportState()
 
     switch (state) {
     case NetworkBootstrapState::Connected:
-        setStatus("MULTIPLAYER CONNECTED: BOTH PLAYERS CHOOSE NEW GAME");
+        setStatus(configuredPlayers > 2
+            ? "MULTIPLAYER CONNECTED: ALL PLAYERS CHOOSE NEW GAME"
+            : "MULTIPLAYER CONNECTED: BOTH PLAYERS CHOOSE NEW GAME");
         break;
     case NetworkBootstrapState::Rejected:
         setStatus(std::string("MULTIPLAYER CONNECTION REJECTED: ") + handshakeRejectionMessage(bootstrap.rejection()));
@@ -1516,6 +1682,22 @@ static void nativeWeaponAfter(const GameCommand& command, const AuthoritativeCom
         before.targetHp, target != nullptr ? critter_get_hits(target) : -1, before.otherHp, other != nullptr ? critter_get_hits(other) : -1);
 }
 
+void observeRosterSmokeCommand(const GameCommand& command, const AuthoritativeCommandResult& outcome)
+{
+    const auto* face = std::get_if<FaceCommand>(&command.payload);
+    if (configuredPlayers <= 2 || !smokeTestEnabled || face == nullptr
+        || face->rotation != static_cast<int>(command.playerId.value % ROTATION_COUNT)
+        || outcome.result.status != CommandStatus::Accepted) return;
+    if (std::find(rosterSmokeFacedPlayers.begin(), rosterSmokeFacedPlayers.end(), command.playerId)
+        == rosterSmokeFacedPlayers.end()) {
+        Object* actor = networkWorldPlayerActor(command.playerId);
+        if (actor == nullptr || actor->rotation != face->rotation) return;
+        rosterSmokeFacedPlayers.push_back(command.playerId);
+        std::fprintf(stderr, "NATIVE_ROSTER_FACING_PASS player=%u sequence=%llu rotation=%d\n",
+            command.playerId.value, static_cast<unsigned long long>(command.sequence.value), face->rotation);
+    }
+}
+
 bool submitHostCommand(GameCommandPayload payload)
 {
     if (launchOptions.mode != NetworkLaunchMode::Host || !networkWorldActive() || snapshotCapacityFailed()) {
@@ -1532,6 +1714,7 @@ bool submitHostCommand(GameCommandPayload payload)
     bool needsCombatCheckpoint = isCheckpointedCombatAction(command.payload);
     auto weaponBefore = nativeWeaponBefore(command);
     AuthoritativeCommandResult outcome = networkWorldProcessCommand(command);
+    observeRosterSmokeCommand(command, outcome);
     nativeWeaponAfter(command, outcome, weaponBefore);
     bool accepted = outcome.result.status == CommandStatus::Accepted;
     if (accepted && (std::holds_alternative<EquipmentCommand>(command.payload)
@@ -1637,7 +1820,13 @@ void networkRuntimeBackgroundProcess()
             lobby.poll();
             while (auto completed = lobby.takeStoryPresentationCompleted())
                 networkWorldCompleteStory(completed->playerId, completed->revision);
+            pumpStableStoryRecovery();
         }
+        return;
+    }
+    if (configuredPlayers > 2 && !rosterGameplayStarted) {
+        pollRosterPregame();
+        reportAgentWorldState();
         return;
     }
     if (!lobbyStarted) {
@@ -1775,13 +1964,13 @@ void networkRuntimeBackgroundProcess()
         presentPendingGameChatMessages();
         if (launchOptions.mode == NetworkLaunchMode::Host) {
             networkWorldObserveWorldMapDiscoveries();
-            networkWorldCombatSetPlayerConnected(kGuestPlayerId,
-                lobby.state() == NetworkLobbyState::Ready);
-            networkWorldDialogueSetConnected(kHostPlayerId, true);
-            networkWorldDialogueSetConnected(kGuestPlayerId,
-                lobby.state() == NetworkLobbyState::Ready);
-            networkWorldDirectTradeSetConnected(kGuestPlayerId,
-                lobby.state() == NetworkLobbyState::Ready);
+            for (PlayerId id : networkWorldPlayerIds()) {
+                bool connected = id == kHostPlayerId || (configuredPlayers > 2
+                    ? lobby.peerConnected(id) : lobby.state() == NetworkLobbyState::Ready);
+                networkWorldCombatSetPlayerConnected(id, connected);
+                networkWorldDialogueSetConnected(id, connected);
+                networkWorldDirectTradeSetConnected(id, connected);
+            }
             networkWorldCombatTick();
             if (companionCombatRunning && isInCombat()
                 && combat_whose_turn() == networkWorldPlayerActor(kHostPlayerId)
@@ -1958,6 +2147,19 @@ void networkRuntimeBackgroundProcess()
                     combat_over_from_load();
                 }
             }
+            if (configuredPlayers > 2) {
+                if (!pendingRosterRecoveryRequest.has_value()) pendingRosterRecoveryRequest = lobby.takePeerRecoveryRequest();
+                if (pendingRosterRecoveryRequest.has_value()) {
+                    WorldSnapshot snapshot;
+                    if (captureRuntimeCheckpoint(lobby.latestAuthoritativeEvent(), snapshot)) {
+                        if (!lobby.sendRecovery(pendingRosterRecoveryRequest->playerId,
+                                pendingRosterRecoveryRequest->lastApplied, snapshot)) {
+                            debug_printf("Multiplayer roster recovery response could not be sent.\n");
+                        }
+                        pendingRosterRecoveryRequest.reset();
+                    }
+                }
+            } else {
             if (!pendingRecoveryRequest.has_value()) {
                 pendingRecoveryRequest = lobby.takeRecoveryRequest();
             }
@@ -1972,6 +2174,7 @@ void networkRuntimeBackgroundProcess()
                     pendingRecoveryRequest.reset();
                 }
             }
+            }
             if (snapshotCapacityFailed()) return;
             while (std::optional<GameCommand> command = deferredPeerRestCommand.has_value()
                     ? std::exchange(deferredPeerRestCommand, std::nullopt)
@@ -1982,6 +2185,7 @@ void networkRuntimeBackgroundProcess()
                 }
                 auto weaponBefore = nativeWeaponBefore(*command);
                 AuthoritativeCommandResult outcome = networkWorldProcessCommand(*command);
+                observeRosterSmokeCommand(*command, outcome);
                 nativeWeaponAfter(*command, outcome, weaponBefore);
                 if (smokeInventoryActions && outcome.result.status == CommandStatus::Accepted
                     && !outcome.replayed && std::holds_alternative<InventoryActionCommand>(command->payload)) {
@@ -2030,7 +2234,7 @@ void networkRuntimeBackgroundProcess()
                     && !std::holds_alternative<InteractCommand>(command->payload)
                     && !std::holds_alternative<PickupCommand>(command->payload)
                     && !std::holds_alternative<LootCommand>(command->payload);
-                bool outcomeSent = lobby.sendCommandOutcome(std::move(outcome));
+                bool outcomeSent = lobby.sendCommandOutcome(command->playerId, std::move(outcome));
                 if (smokeActionCheckpoint
                     && smokeScenario == SmokeScenario::CombatReconnect) {
                     smokeCombatAttackAccepted = true;
@@ -2086,6 +2290,17 @@ void networkRuntimeBackgroundProcess()
                 debug_printf("Multiplayer recovery snapshot boundary could not be confirmed.\n");
                 lobby.abortRecovery();
                 break;
+            }
+            replicaWorldReady = true;
+            if (snapshot->phase == SessionPhase::Ending
+                && !confirmEndingAndDrain(snapshot->phaseRevision)) {
+                debug_printf("Multiplayer recovered ending checkpoint could not be confirmed.\n");
+                lobby.abortRecovery();
+                break;
+            }
+            if (snapshot->phase == SessionPhase::Ending && snapshot->story.revision != 0
+                && snapshot->story.kind == StoryPresentationKind::Finale && !snapshot->story.active) {
+                game_user_wants_to_quit = 2;
             }
             if (smokeScenario == SmokeScenario::CombatReconnect
                 && smokeCombatAttackObserved
@@ -2275,7 +2490,7 @@ void networkRuntimeBackgroundProcess()
                     if (combat->phase == SessionPhase::Exploration) {
                         char message[] = "Combat ended.";
                         display_print(message);
-                    } else if (networkWorldActiveCombatOwner() == kGuestPlayerId) {
+                    } else if (networkWorldActiveCombatOwner() == localPlayerId()) {
                         char message[] = "Your combat turn. Press Space to end turn.";
                         display_print(message);
                     } else if (networkWorldActiveCombatOwner() == kHostPlayerId) {
@@ -2351,13 +2566,6 @@ void networkRuntimeBackgroundProcess()
                         && !networkWorldApplyPeerLoot(loot))
                         debug_printf("Multiplayer checkpointed loot presentation could not be applied.\n");
                 }
-                if (state->phase == SessionPhase::Ending
-                    && !lobby.confirmSessionEndingApplied(state->phaseRevision)) {
-                    debug_printf("Multiplayer ending checkpoint could not be confirmed.\n");
-                }
-                if (state->phase == SessionPhase::Ending && state->story.revision != 0
-                    && state->story.kind == StoryPresentationKind::Finale && !state->story.active)
-                    game_user_wants_to_quit = 2;
                 while (!pendingCombatEffectAcks.empty()
                     && pendingCombatEffectAcks.front().value <= state->lastIncludedEvent.value) {
                     pendingCombatEffectAcks.pop_front();
@@ -2371,6 +2579,13 @@ void networkRuntimeBackgroundProcess()
                     lobby.abortRecovery();
                     break;
                 }
+                if (state->phase == SessionPhase::Ending
+                    && !confirmEndingAndDrain(state->phaseRevision)) {
+                    debug_printf("Multiplayer ending checkpoint could not be confirmed.\n");
+                }
+                if (state->phase == SessionPhase::Ending && state->story.revision != 0
+                    && state->story.kind == StoryPresentationKind::Finale && !state->story.active)
+                    game_user_wants_to_quit = 2;
                 if ((smokeScenario == SmokeScenario::CombatAttack
                         || smokeScenario == SmokeScenario::CombatMove
                         || smokeScenario == SmokeScenario::CombatKill
@@ -2533,28 +2748,42 @@ bool startConfiguredRuntime()
     }
 
     SessionId sessionId = launchOptions.mode == NetworkLaunchMode::Host ? createSessionId() : SessionId {};
-    if (!bootstrap.start(launchOptions, digest, sessionId)) {
-        setStatus(std::string("MULTIPLAYER CONNECTION FAILED: ") + networkBootstrapErrorMessage(bootstrap.error()));
-        return false;
-    }
     reconnectTokens.reset(sessionId);
-    if (launchOptions.mode == NetworkLaunchMode::Host
-        && reconnectTokens.install(kGuestPlayerId, bootstrap.reconnectToken()) != ReconnectTokenError::None) {
-        setStatus("MULTIPLAYER CONNECTION FAILED: COULD NOT INSTALL RECONNECT CREDENTIAL");
-        bootstrap.stop();
-        return false;
-    }
-
-    reportedState = bootstrap.state();
-    if (launchOptions.mode == NetworkLaunchMode::Host) {
-        std::string status = "MULTIPLAYER HOST: WAITING ON PORT " + std::to_string(bootstrap.port());
-        if (std::optional<TransportPeerIdentity> identity = bootstrap.localIdentity()) {
-            status += " FINGERPRINT " + formatTransportPeerIdentity(*identity);
+    rosterPregameStarted = rosterGameplayStarted = false;
+    rosterSmokeFacedPlayers.clear();
+    rosterSmokeReconnectedPlayers.clear();
+    if (configuredPlayers > 2 && launchOptions.mode == NetworkLaunchMode::Host) {
+        if (!rosterBootstrap.start(launchOptions.port, digest, sessionId, 5000, configuredPlayers)
+            || !rosterLobby.startHost(sessionId, configuredPlayers)) {
+            setStatus("MULTIPLAYER ROSTER HOST FAILED: COULD NOT LISTEN");
+            return false;
         }
+        rosterPregameStarted = true;
+        launchOptions.port = rosterBootstrap.port();
+        std::string status = "MULTIPLAYER HOST: WAITING ON PORT " + std::to_string(rosterBootstrap.port())
+            + " PLAYERS " + std::to_string(configuredPlayers);
+        if (auto identity = rosterBootstrap.identity()) status += " FINGERPRINT " + formatTransportPeerIdentity(*identity);
         setStatus(status);
     } else {
-        setStatus("MULTIPLAYER GUEST: CONNECTING TO " + launchOptions.address + ":" + std::to_string(launchOptions.port)
-            + (launchOptions.expectedHostIdentity.has_value() ? " WITH VERIFIED FINGERPRINT" : " USING TOFU"));
+        if (!bootstrap.start(launchOptions, digest, sessionId, 5000, configuredPlayers)) {
+            setStatus(std::string("MULTIPLAYER CONNECTION FAILED: ") + networkBootstrapErrorMessage(bootstrap.error()));
+            return false;
+        }
+        if (launchOptions.mode == NetworkLaunchMode::Host
+            && reconnectTokens.install(kGuestPlayerId, bootstrap.reconnectToken()) != ReconnectTokenError::None) {
+            setStatus("MULTIPLAYER CONNECTION FAILED: COULD NOT INSTALL RECONNECT CREDENTIAL");
+            bootstrap.stop();
+            return false;
+        }
+        reportedState = bootstrap.state();
+        if (launchOptions.mode == NetworkLaunchMode::Host) {
+            std::string status = "MULTIPLAYER HOST: WAITING ON PORT " + std::to_string(bootstrap.port());
+            if (auto identity = bootstrap.localIdentity()) status += " FINGERPRINT " + formatTransportPeerIdentity(*identity);
+            setStatus(status);
+        } else {
+            setStatus("MULTIPLAYER GUEST: CONNECTING TO " + launchOptions.address + ":" + std::to_string(launchOptions.port)
+                + (launchOptions.expectedHostIdentity.has_value() ? " WITH VERIFIED FINGERPRINT" : " USING TOFU"));
+        }
     }
 
     if (!backgroundProcessRegistered) {
@@ -2592,6 +2821,21 @@ bool networkRuntimeConfigure(int argc, char** argv)
     }
     return true;
 #else
+    configuredPlayers = 2;
+    bool playerCountSpecified = false;
+    for (int index = 1; index < argc; ++index) {
+        std::string argument = argv[index] != nullptr ? argv[index] : "";
+        const std::string prefix = "--multiplayer-players=";
+        if (argument != "--multiplayer-players" && argument.rfind(prefix, 0) != 0) continue;
+        std::string count = argument.rfind(prefix, 0) == 0 ? argument.substr(prefix.size())
+            : index + 1 < argc && argv[index + 1] != nullptr ? argv[++index] : "";
+        if (playerCountSpecified || count.size() != 1 || count[0] < '2' || count[0] > '4') {
+            std::fprintf(stderr, "Invalid multiplayer player count: specify 2, 3 or 4 once.\n");
+            return false;
+        }
+        configuredPlayers = static_cast<std::size_t>(count[0] - '0');
+        playerCountSpecified = true;
+    }
     NetworkLaunchParseResult result = parseNetworkLaunchOptions(argc, argv);
     if (!result) {
         std::fprintf(stderr, "Invalid multiplayer launch options: %s.\n", networkLaunchParseErrorMessage(result.error));
@@ -2599,6 +2843,9 @@ bool networkRuntimeConfigure(int argc, char** argv)
     }
     launchOptions = result.options;
     smokeTestEnabled = false;
+    smokeNativeRoster = smokeNativeRosterTravel = false;
+    smokeRosterSave = smokeRosterReconnect = smokeRosterCombat = smokeRosterRest = false;
+    smokeRosterSavedSlot = -1;
     smokeScenario = SmokeScenario::Movement;
     smokeNativeInventoryDefeat = smokeNativeInventoryDefeatTriggered = false;
     smokeNativeInventoryHeldAt = {};
@@ -2644,6 +2891,23 @@ bool networkRuntimeConfigure(int argc, char** argv)
     for (int index = 1; index < argc; index++) {
         if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-test") == 0) {
             smokeTestEnabled = true;
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-native-roster") == 0) {
+            smokeNativeRoster = true;
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-travel") == 0) {
+            smokeNativeRosterTravel = true;
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-save") == 0) {
+            smokeRosterSave = true;
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-reconnect") == 0) {
+            smokeRosterReconnect = true;
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-combat") == 0) {
+            smokeRosterCombat = true;
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-rest") == 0) {
+            smokeRosterRest = true;
+            smokeScenario = SmokeScenario::Rest;
+        } else if (argv[index] != nullptr && std::strncmp(argv[index], "--multiplayer-smoke-roster-saved-slot=", 38) == 0) {
+            const std::string slot = std::string(argv[index]).substr(38);
+            if (slot.size() != 1 || slot[0] < '0' || slot[0] > '9') return false;
+            smokeRosterSavedSlot = slot[0] - '0';
         } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-knife-gift") == 0) {
             smokeKnifeGift = true;
         } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-inventory-actions") == 0) {
@@ -5599,11 +5863,362 @@ static bool runLiveRecoverySmoke(const CharacterCreationSheet& sheet,
     return false;
 }
 
+static std::uint64_t rosterInventoryFingerprint(Object* actor)
+{
+    std::uint64_t digest = kFnvOffsetBasis;
+    auto visit = [&](auto&& self, Object* holder) -> bool {
+        hashUInt64(digest, holder->data.inventory.length);
+        for (int index = 0; index < holder->data.inventory.length; ++index) {
+            const auto& entry = holder->data.inventory.items[index];
+            ItemDescriptor descriptor;
+            if (!networkWorldDescribeItem(entry.item, descriptor)) return false;
+            hashUInt64(digest, static_cast<std::uint64_t>(entry.quantity));
+            hashUInt64(digest, static_cast<std::uint64_t>(descriptor.pid));
+            hashUInt64(digest, static_cast<std::uint64_t>(descriptor.extendedFlags));
+            hashUInt64(digest, static_cast<std::uint64_t>(descriptor.data0));
+            hashUInt64(digest, static_cast<std::uint64_t>(descriptor.data1));
+            if (!self(self, entry.item)) return false;
+        }
+        return true;
+    };
+    return actor != nullptr && visit(visit, actor) ? digest : 0;
+}
+
+static bool readRosterSmokeSave(MultiplayerSaveSidecar& sidecar)
+{
+    DB_FILE* stream = db_fopen("SAVEGAME\\SLOT01\\MULTI.DAT", "rb");
+    if (stream == nullptr) return false;
+    const int length = db_filelength(stream);
+    if (length <= 0 || static_cast<std::size_t>(length) > kMultiplayerSaveMaximumSize) {
+        db_fclose(stream);
+        return false;
+    }
+    std::vector<std::uint8_t> bytes(static_cast<std::size_t>(length));
+    const bool read = db_fread(bytes.data(), 1, bytes.size(), stream) == bytes.size();
+    db_fclose(stream);
+    auto decoded = decodeMultiplayerSave(bytes);
+    if (!read || !decoded || validateNativeMultiplayerSave(decoded.sidecar, configuredPlayers) != MultiplayerSaveError::None) return false;
+    sidecar = std::move(decoded.sidecar);
+    return true;
+}
+
+static bool reportRosterSmokeSavedState(const char* stage)
+{
+    std::vector<QueueEventState> timers;
+    if (!queue_capture_state(timers)) return false;
+    for (PlayerId id : networkWorldPlayerIds()) {
+        if (id == kHostPlayerId) continue;
+        Object* actor = networkWorldPlayerActor(id);
+        int deadline = 0;
+        int matchingTimers = 0;
+        for (const auto& timer : timers) {
+            if (timer.owner == actor && timer.eventType == EVENT_TYPE_POISON) {
+                deadline = timer.time;
+                ++matchingTimers;
+            }
+        }
+        auto fingerprint = rosterInventoryFingerprint(actor);
+        if (actor == nullptr || fingerprint == 0 || matchingTimers != 1 || deadline <= game_time()) return false;
+        std::fprintf(stderr, "NATIVE_ROSTER_SAVED_STATE stage=%s player=%u inventory=%llu hp=%d poison=%d radiation=%d timer=%d\n",
+            stage, id.value, static_cast<unsigned long long>(fingerprint), critter_get_hits(actor),
+            actor->data.critter.poison, actor->data.critter.radiation, deadline);
+    }
+    return true;
+}
+
+static bool runNativeRosterSmoke()
+{
+    if (configuredPlayers < 3) {
+        setStatus("MULTIPLAYER ROSTER SMOKE FAILED: THREE OR FOUR PLAYERS REQUIRED");
+        return false;
+    }
+    std::optional<MultiplayerSaveSidecar> expectedSave;
+    std::vector<std::pair<PlayerId, std::uint64_t>> expectedInventories;
+    if (launchOptions.mode == NetworkLaunchMode::Host && smokeRosterSavedSlot >= 0) {
+        if (!LoadMultiplayerGameSlot(smokeRosterSavedSlot) || !networkRuntimePrepareLoadedSaveLobby()
+            || !pendingLoadedSave.has_value()) {
+            std::fprintf(stderr, "NATIVE_ROSTER_LOAD_FAIL gate=load_slot\n");
+            return false;
+        }
+        expectedSave = pendingLoadedSave;
+        for (const auto& remote : pendingLoadedRemoteActors) {
+            auto digest = rosterInventoryFingerprint(remote.second);
+            if (digest == 0) return false;
+            expectedInventories.emplace_back(remote.first, digest);
+        }
+    }
+    bool entered = false;
+    bool initialized = false;
+    bool faceSent = false;
+    bool travelled = false;
+    bool reconnectRequested = false;
+    bool reconnectConfirmed = false;
+    bool terminalRequested = false;
+    bool probing = false;
+    bool restStarted = false;
+    bool restApproved = false;
+    bool restCompleted = false;
+    bool storyCompleted = false;
+    bool realtimeClockIsolated = false;
+    int restStartTime = 0;
+    std::size_t restPartialApprovals = 0;
+    std::chrono::steady_clock::time_point restApprovalAt {};
+    struct RestoreRealtimeClock {
+        bool& isolated;
+        ~RestoreRealtimeClock() { if (isolated) scr_enable_critters(); }
+    } clockCleanup { realtimeClockIsolated };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(90);
+    while (std::chrono::steady_clock::now() < deadline && !networkRuntimeFailed()) {
+        networkRuntimeBackgroundProcess();
+        if (smokeNativeStory) networkRuntimeProcessPendingStory();
+        if (rosterPregameStarted && !pendingLocalSheet.has_value()) {
+            CharacterCreationSheet sheet;
+            sheet.playerId = networkRuntimePresentedPlayerId();
+            sheet.name = "Roster Player " + std::to_string(sheet.playerId.value);
+            sheet.primaryStats = { 5, 5, 5, 5, 5, 5, 10 };
+            sheet.taggedSkills = { SKILL_SMALL_GUNS, SKILL_FIRST_AID, SKILL_SPEECH };
+            pendingLocalSheet = sheet;
+        }
+        if (!entered && networkRuntimeLobbyReady()) {
+            if (launchOptions.mode == NetworkLaunchMode::Host && !networkRuntimeStartRequested()) {
+                if (!networkRuntimeRequestStart()) break;
+            }
+            if (networkRuntimeStartRequested()) {
+                entered = networkRuntimeEnterWorld();
+                if (!entered) break;
+                if (expectedSave.has_value()) {
+                    for (const auto& saved : expectedSave->players) {
+                        Object* actor = networkWorldPlayerActor(saved.playerId);
+                        auto* state = playerStateForActor(actor);
+                        if (state == nullptr || state->build != saved.build) {
+                            std::fprintf(stderr, "NATIVE_ROSTER_LOAD_FAIL gate=build player=%u\n", saved.playerId.value);
+                            return false;
+                        }
+                    }
+                    for (const auto& expected : expectedInventories) {
+                        if (rosterInventoryFingerprint(networkWorldPlayerActor(expected.first)) != expected.second) {
+                            std::fprintf(stderr, "NATIVE_ROSTER_LOAD_FAIL gate=inventory player=%u\n", expected.first.value);
+                            return false;
+                        }
+                    }
+                    if (!reportRosterSmokeSavedState("load")) {
+                        std::fprintf(stderr, "NATIVE_ROSTER_LOAD_FAIL gate=remote_timer\n");
+                        return false;
+                    }
+                    std::fprintf(stderr, "NATIVE_ROSTER_LOAD_PASS players=%zu remote_objects=%zu sidecar_version=%u inventories_preserved=1 builds_preserved=1 remote_timers_preserved=1\n",
+                        configuredPlayers, configuredPlayers - 1, expectedSave->version);
+                }
+                std::fprintf(stderr, "NATIVE_ROSTER_ENTERED player=%u players=%zu map=%d\n",
+                    networkRuntimePresentedPlayerId().value, configuredPlayers, map_data.field_34);
+            }
+        }
+        if (entered && !initialized && (launchOptions.mode == NetworkLaunchMode::Host || replicaWorldReady)) {
+            object_animate();
+            WorldSnapshot ready;
+            if (networkWorldCaptureSnapshot({}, ready)) {
+                if (!networkWorldRunRosterSmokeTest(false)) break;
+                initialized = true;
+                engineExecutionProbeBegin();
+                probing = true;
+            }
+        }
+        if (initialized && !faceSent) {
+            const int rotation = static_cast<int>(networkRuntimePresentedPlayerId().value % ROTATION_COUNT);
+            faceSent = launchOptions.mode == NetworkLaunchMode::Host
+                ? networkRuntimeSubmitLocalFacing(rotation)
+                : lobby.sendLocalFacing(rotation, networkWorldPhaseRevision());
+            if (!faceSent) break;
+        }
+        if (initialized && faceSent && smokeRosterReconnect
+            && networkRuntimePresentedPlayerId().value == configuredPlayers) {
+            if (!reconnectRequested) {
+                reconnectRequested = lobby.disconnectForReconnect();
+                if (!reconnectRequested) break;
+                nextReconnectAttempt = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+                std::fprintf(stderr, "NATIVE_ROSTER_RECONNECT_REQUEST player=%u\n", networkRuntimePresentedPlayerId().value);
+            } else if (!reconnectConfirmed && lobby.state() == NetworkLobbyState::Ready
+                && !lobby.recoveryInProgress() && replicaWorldReady) {
+                reconnectConfirmed = true;
+                std::fprintf(stderr, "NATIVE_ROSTER_RECONNECT_PASS player=%u actor_identity=1 credential=1 pinned_host=1 recovery=1\n",
+                    networkRuntimePresentedPlayerId().value);
+            }
+        }
+        if (initialized && faceSent && smokeRosterRest && !restApproved
+            && launchOptions.mode == NetworkLaunchMode::Join
+            && lobby.state() == NetworkLobbyState::Ready && !lobby.recoveryInProgress()
+            && networkWorldPendingRestMinutes() == 10) {
+            const auto ready = networkWorldRestReadyPlayers();
+            const PlayerId local = networkRuntimePresentedPlayerId();
+            bool predecessorsReady = ready.size() == local.value - 1;
+            for (std::size_t index = 0; index < ready.size(); ++index) {
+                predecessorsReady = predecessorsReady && ready[index].value == index + 1;
+            }
+            if (predecessorsReady && restApprovalAt == std::chrono::steady_clock::time_point {}) {
+                restApprovalAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(150);
+            }
+            if (predecessorsReady && std::chrono::steady_clock::now() >= restApprovalAt) {
+                restApproved = networkRuntimeSubmitLocalRest(10);
+                if (!restApproved) break;
+                std::fprintf(stderr, "NATIVE_ROSTER_REST_APPROVED player=%u predecessors=%zu authenticated_command=1\n",
+                    local.value, ready.size());
+            }
+        }
+        if (initialized && faceSent && launchOptions.mode == NetworkLaunchMode::Host && !terminalRequested) {
+            bool everyPlayerFaced = true;
+            for (PlayerId id : networkWorldPlayerIds()) {
+                Object* actor = networkWorldPlayerActor(id);
+                everyPlayerFaced = everyPlayerFaced && actor != nullptr
+                    && std::find(rosterSmokeFacedPlayers.begin(), rosterSmokeFacedPlayers.end(), id) != rosterSmokeFacedPlayers.end()
+                    && !anim_busy(actor);
+            }
+            bool recovered = !smokeRosterReconnect
+                || (std::find(rosterSmokeReconnectedPlayers.begin(), rosterSmokeReconnectedPlayers.end(), PlayerId { static_cast<std::uint32_t>(configuredPlayers) })
+                        != rosterSmokeReconnectedPlayers.end()
+                    && lobby.acknowledgedEvent(PlayerId { static_cast<std::uint32_t>(configuredPlayers) }).value >= lobby.latestAuthoritativeEvent().value);
+            if (everyPlayerFaced && recovered && smokeRosterRest && !restStarted) {
+                // Hold only background critter ticking while consent arrives.
+                // The real RestCommand still executes native timed queues and
+                // host rules when every authenticated player has approved.
+                scr_disable_critters();
+                realtimeClockIsolated = true;
+                restStartTime = game_time();
+                restStarted = networkRuntimeSubmitLocalRest(10);
+                if (!restStarted || networkWorldPendingRestMinutes() != 10) {
+                    std::fprintf(stderr, "NATIVE_ROSTER_REST_FAIL gate=proposal map=%d\n", map_data.field_34);
+                    break;
+                }
+            }
+            if (restStarted && !restCompleted) {
+                const auto ready = networkWorldRestReadyPlayers();
+                if (!ready.empty()) {
+                    if (ready.size() >= configuredPlayers || game_time() != restStartTime) {
+                        std::fprintf(stderr, "NATIVE_ROSTER_REST_FAIL gate=early_clock ready=%zu time=%d/%d\n",
+                            ready.size(), game_time(), restStartTime);
+                        break;
+                    }
+                    if (ready.size() > restPartialApprovals) {
+                        restPartialApprovals = ready.size();
+                        std::fprintf(stderr, "NATIVE_ROSTER_REST_WAIT players=%zu ready=%zu time_unchanged=1\n",
+                            configuredPlayers, ready.size());
+                    }
+                } else if (networkWorldPendingRestMinutes() == 0) {
+                    const int expected = restStartTime + 10 * (GAME_TIME_TICKS_PER_HOUR / 60);
+                    if (game_time() != expected || restPartialApprovals != configuredPlayers - 1) {
+                        std::fprintf(stderr, "NATIVE_ROSTER_REST_FAIL gate=duration time=%d/%d witnessed=%zu\n",
+                            game_time(), expected, restPartialApprovals);
+                        break;
+                    }
+                    restCompleted = true;
+                    scr_enable_critters();
+                    realtimeClockIsolated = false;
+                    std::fprintf(stderr,
+                        "NATIVE_ROSTER_REST_PASS players=%zu approvals=%zu minutes=10 before_unanimous_clock_held=1 native_clock_advanced=1 realtime_clock_isolated=1\n",
+                        configuredPlayers, configuredPlayers);
+                }
+            }
+            if (everyPlayerFaced && recovered && (!smokeRosterRest || restCompleted)) {
+                if (smokeNativeStory && !storyCompleted) {
+                    storyCompleted = networkWorldRunStoryResolverSmoke([&] {
+                        auto result = networkRuntimePresentStory(StoryPresentationKind::Movie, MOVIE_VEXPLD,
+                            GAME_MOVIE_FADE_IN | GAME_MOVIE_FADE_OUT | GAME_MOVIE_PAUSE_MUSIC, {});
+                        return result.has_value() && *result == 0 && !storyFailed
+                            && !networkWorldStory().active
+                            && networkWorldStory().completed.size() == configuredPlayers;
+                    });
+                    if (!storyCompleted) return false;
+                    std::fprintf(stderr, "NATIVE_ROSTER_STORY_PASS players=%zu completed=%zu actual_movie=1 scoped_resolver=1 authenticated_reconnect=%d\n",
+                        configuredPlayers, networkWorldStory().completed.size(),
+                        std::find(rosterSmokeReconnectedPlayers.begin(), rosterSmokeReconnectedPlayers.end(),
+                            PlayerId { static_cast<std::uint32_t>(configuredPlayers) }) != rosterSmokeReconnectedPlayers.end());
+                }
+                if (smokeRosterCombat && !networkWorldRunRosterCombatSmokeTest()) break;
+                if (smokeNativeRosterTravel && !travelled) {
+                    if (!networkWorldRunRosterSmokeTest(true)) break;
+                    travelled = true;
+                }
+                if (smokeRosterSave) {
+                    if (!smokeNativeRosterTravel) {
+                        for (PlayerId id : networkWorldPlayerIds()) {
+                            if (id == kHostPlayerId) continue;
+                            Object* actor = networkWorldPlayerActor(id);
+                            actor->data.critter.poison = static_cast<int>(id.value + 7);
+                            queue_remove_this(actor, EVENT_TYPE_POISON);
+                            if (queue_add(1000000 + static_cast<int>(id.value * 1000), actor, nullptr, EVENT_TYPE_POISON) != 0
+                                || item_caps_adjust(actor, static_cast<int>(id.value * 17)) != 0) return false;
+                        }
+                    }
+                    MultiplayerSaveSidecar published;
+                    if (!SaveMultiplayerGameSlot(0) || !readRosterSmokeSave(published)
+                        || !reportRosterSmokeSavedState("save")) {
+                        std::fprintf(stderr, "NATIVE_ROSTER_SAVE_FAIL gate=native_disk_publication\n");
+                        return false;
+                    }
+                    std::fprintf(stderr, "NATIVE_ROSTER_SAVE_PASS players=%zu remote_objects=%zu sidecar_version=%u\n",
+                        configuredPlayers, configuredPlayers - 1, published.version);
+                }
+                std::fprintf(stderr, "NATIVE_ROSTER_COMMANDS_PASS players=%zu facing=every_player travel=%d\n",
+                    configuredPlayers, travelled);
+                terminalRequested = true;
+                networkRuntimeEndHostSession();
+            }
+        }
+        if (entered && networkWorldPhase() == SessionPhase::Ending
+            && (launchOptions.mode == NetworkLaunchMode::Join
+                || lobby.acknowledgedEndingPhaseRevision() == networkWorldPhaseRevision())) {
+            WorldSnapshot snapshot;
+            SnapshotDigestResult digest;
+            EventSequence boundary = launchOptions.mode == NetworkLaunchMode::Host
+                ? lobby.latestAuthoritativeEvent() : lobby.lastAppliedEvent();
+            if (!networkWorldCaptureAuthoritativeState(boundary, snapshot)) {
+                const auto& diagnostic = networkWorldLastSnapshotCaptureDiagnostic();
+                if (diagnostic.failure == SnapshotCaptureFailure::BusyObject) {
+                    get_input();
+                    object_animate();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    continue;
+                }
+                std::fprintf(stderr, "NATIVE_ROSTER_TERMINAL_CAPTURE_FAIL failure=%d section=%s error=%d\n",
+                    static_cast<int>(diagnostic.failure), diagnostic.section,
+                    static_cast<int>(diagnostic.snapshotError));
+                break;
+            }
+            if (snapshot.actors.size() != configuredPlayers || !(digest = computeSnapshotDigest(snapshot))) {
+                std::fprintf(stderr, "NATIVE_ROSTER_TERMINAL_DIGEST_FAIL actors=%zu error=%d\n",
+                    snapshot.actors.size(), static_cast<int>(digest.error));
+                break;
+            }
+            auto counts = engineExecutionProbeEnd();
+            if (launchOptions.mode == NetworkLaunchMode::Join
+                && (counts.scriptProcedures != 0 || counts.combatAttacks != 0 || counts.randomDraws != 0)) {
+                std::fprintf(stderr, "NATIVE_ROSTER_REPLICA_RULE_FAIL scripts=%u attacks=%u rng=%u\n",
+                    counts.scriptProcedures, counts.combatAttacks, counts.randomDraws);
+                setStatus("MULTIPLAYER ROSTER SMOKE FAILED: REPLICA EXECUTED RULES");
+                break;
+            }
+            std::fprintf(stdout,
+                "MULTIPLAYER_ROSTER_SMOKE_PASS player=%u players=%zu actors=%zu digest=%llu scripts=%u attacks=%u rng=%u map=%d\n",
+                networkRuntimePresentedPlayerId().value, configuredPlayers, snapshot.actors.size(),
+                static_cast<unsigned long long>(digest.digest.overall), counts.scriptProcedures,
+                counts.combatAttacks, counts.randomDraws, snapshot.mapId);
+            std::fflush(stdout);
+            return true;
+        }
+        get_input();
+        object_animate();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    if (probing) engineExecutionProbeEnd();
+    std::fprintf(stderr, "MULTIPLAYER_ROSTER_SMOKE_FAIL player=%u entered=%d initialized=%d faced=%d status=%s\n",
+        networkRuntimePresentedPlayerId().value, entered, initialized, faceSent, networkRuntimeStatus());
+    return false;
+}
+
 bool networkRuntimeRunSmokeTest()
 {
     if (!smokeTestEnabled || launchOptions.mode == NetworkLaunchMode::Disabled) {
         return false;
     }
+    if (configuredPlayers > 2 || smokeNativeRoster) return runNativeRosterSmoke();
     if (!smokeTestTimedQueueRoundTrip()) {
         setStatus("MULTIPLAYER SMOKE TEST FAILED: TIMED QUEUE ROUND TRIP");
         return false;
@@ -6919,10 +7534,32 @@ bool networkRuntimeIsGuestReplica()
         && networkWorldReplicaSessionActive();
 }
 
+std::size_t networkRuntimePlayerCount()
+{
+    return configuredPlayers;
+}
+
+bool networkRuntimeSetPlayerCount(std::size_t playerCount)
+{
+    if (playerCount < 2 || playerCount > kMaximumSessionPlayers || networkWorldActive()) return false;
+    if (playerCount != configuredPlayers) networkRuntimeDisconnect();
+    configuredPlayers = playerCount;
+    return true;
+}
+
+const CharacterCreationSheet* networkRuntimeSheet(PlayerId playerId)
+{
+    if (configuredPlayers > 2 && !rosterGameplayStarted) return rosterLobby.sheet(playerId);
+    return lobbyStarted ? lobby.sheet(playerId) : nullptr;
+}
+
 bool networkRuntimeConnected()
 {
-    return lobbyStarted
-        && (lobby.state() == NetworkLobbyState::Waiting || lobby.state() == NetworkLobbyState::Ready);
+    if (configuredPlayers > 2 && !rosterGameplayStarted) {
+        return rosterPregameStarted && (rosterLobby.state() == NetworkLobbyState::Waiting
+            || rosterLobby.state() == NetworkLobbyState::Ready);
+    }
+    return lobbyStarted && (lobby.state() == NetworkLobbyState::Waiting || lobby.state() == NetworkLobbyState::Ready);
 }
 
 bool networkRuntimeHostWorldActive()
@@ -6953,6 +7590,11 @@ MultiplayerSaveError networkRuntimeCaptureSave(std::uint64_t generation,
     if (!networkRuntimeHostWorldActive()) {
         return MultiplayerSaveError::PlayerMissing;
     }
+    if (configuredPlayers > 2) {
+        std::vector<std::pair<PlayerId, ReconnectToken>> credentials;
+        for (const auto& peer : rosterBootstrap.peers()) credentials.emplace_back(peer.playerId, peer.reconnectToken);
+        return networkWorldCaptureMultiplayerSave(generation, saveDatDigest, credentials, sidecar);
+    }
     return networkWorldCaptureMultiplayerSave(generation, saveDatDigest,
         bootstrap.reconnectToken(), sidecar);
 }
@@ -6960,18 +7602,33 @@ MultiplayerSaveError networkRuntimeCaptureSave(std::uint64_t generation,
 bool networkRuntimeStageLoadedSave(const MultiplayerSaveSidecar& sidecar,
     Object* savedGuestActor)
 {
-    if (launchOptions.mode != NetworkLaunchMode::Host
-        || networkWorldActive()
-        || savedGuestActor == nullptr
-        || validateMultiplayerSave(sidecar) != MultiplayerSaveError::None) {
-        return false;
-    }
+    return networkRuntimeStageLoadedSave(sidecar, { { kGuestPlayerId, savedGuestActor } });
+}
 
+bool networkRuntimeStageLoadedSave(const MultiplayerSaveSidecar& sidecar,
+    const std::vector<std::pair<PlayerId, Object*>>& savedRemoteActors)
+{
+    if (launchOptions.mode != NetworkLaunchMode::Host || networkWorldActive()
+        || validateMultiplayerSave(sidecar) != MultiplayerSaveError::None
+        || sidecar.players.size() != configuredPlayers
+        || savedRemoteActors.size() + 1 != configuredPlayers) return false;
+    for (std::size_t index = 0; index < sidecar.players.size(); ++index) {
+        if (sidecar.players[index].playerId.value != index + 1) return false;
+    }
+    for (std::size_t index = 0; index < savedRemoteActors.size(); ++index) {
+        const auto& entry = savedRemoteActors[index];
+        if (entry.first.value != index + 2 || entry.second == nullptr) return false;
+        for (std::size_t previous = 0; previous < index; ++previous) {
+            if (savedRemoteActors[previous].second == entry.second) return false;
+        }
+    }
     discardPendingLoadedSave();
     pendingLoadedSave = sidecar;
-    pendingLoadedGuestActor = savedGuestActor;
-    pendingLoadedGuestActor->flags |= OBJECT_NO_SAVE;
-    pendingLoadedGuestActor->flags &= ~OBJECT_NO_REMOVE;
+    pendingLoadedRemoteActors = savedRemoteActors;
+    for (const auto& entry : pendingLoadedRemoteActors) {
+        entry.second->flags |= OBJECT_NO_SAVE;
+        entry.second->flags &= ~OBJECT_NO_REMOVE;
+    }
     return true;
 }
 
@@ -7038,6 +7695,15 @@ std::optional<int> networkRuntimePresentStory(StoryPresentationKind kind, int mo
         return -1;
     }
     if (lobby.state() == NetworkLobbyState::Ready) lobby.sendAuthoritativeState(checkpoint);
+    struct StoryRecoveryScope {
+        const WorldSnapshot* previous;
+        explicit StoryRecoveryScope(const WorldSnapshot& checkpoint)
+            : previous(stableStoryCheckpoint)
+        {
+            stableStoryCheckpoint = &checkpoint;
+        }
+        ~StoryRecoveryScope() { stableStoryCheckpoint = previous; }
+    } recoveryScope(checkpoint);
     storyPlaying = true;
     std::fprintf(stderr, "NATIVE_STORY_STARTED role=host revision=%llu kind=%u movie=%d\n",
         static_cast<unsigned long long>(state.revision), static_cast<unsigned>(kind), movie);
@@ -7051,6 +7717,7 @@ std::optional<int> networkRuntimePresentStory(StoryPresentationKind kind, int mo
         + (kind == StoryPresentationKind::Movie ? std::chrono::minutes(10) : std::chrono::minutes(30));
     while (game_user_wants_to_quit == 0 && !networkRuntimeFailed()) {
         networkRuntimeBackgroundProcess();
+        pumpStableStoryRecovery();
         while (auto completed = lobby.takeStoryPresentationCompleted())
             networkWorldCompleteStory(completed->playerId, completed->revision);
         const auto& completed = networkWorldStory().completed;
@@ -7152,6 +7819,13 @@ void networkRuntimeEndHostSession()
 
 bool networkRuntimeFailed()
 {
+    if (configuredPlayers > 2 && !rosterGameplayStarted) {
+        return storyFailed || rosterLobby.state() == NetworkLobbyState::Failed
+            || rosterLobby.state() == NetworkLobbyState::Disconnected
+            || rosterBootstrap.error() != NetworkBootstrapError::None
+            || bootstrap.state() == NetworkBootstrapState::Rejected
+            || bootstrap.state() == NetworkBootstrapState::Failed;
+    }
     return storyFailed || bootstrap.state() == NetworkBootstrapState::Rejected
         || bootstrap.state() == NetworkBootstrapState::Failed
         || (lobbyStarted && (lobby.state() == NetworkLobbyState::Rejected || lobby.state() == NetworkLobbyState::Failed));
@@ -7164,21 +7838,29 @@ const char* networkRuntimeStatus()
 
 const CharacterCreationSheet* networkRuntimeLocalSheet()
 {
-    return lobbyStarted ? lobby.localSheet() : nullptr;
+    return networkRuntimeSheet(networkRuntimePresentedPlayerId());
 }
 
 const CharacterCreationSheet* networkRuntimePeerSheet()
 {
-    return lobbyStarted ? lobby.peerSheet() : nullptr;
+    for (std::uint32_t id = 1; id <= configuredPlayers; ++id) {
+        if (id != networkRuntimePresentedPlayerId().value) {
+            if (const auto* sheet = networkRuntimeSheet(PlayerId { id })) return sheet;
+        }
+    }
+    return nullptr;
 }
 
 bool networkRuntimeSendChatMessage(const char* text)
 {
-    return lobbyStarted && text != nullptr && lobby.sendChatMessage(text);
+    if (text == nullptr) return false;
+    if (configuredPlayers > 2 && !rosterGameplayStarted) return rosterPregameStarted && rosterLobby.sendChatMessage(text);
+    return lobbyStarted && lobby.sendChatMessage(text);
 }
 
 std::optional<LobbyChatMessage> networkRuntimeTakeChatMessage()
 {
+    if (configuredPlayers > 2 && !rosterGameplayStarted) return rosterPregameStarted ? rosterLobby.takeChatMessage() : std::nullopt;
     return lobbyStarted ? lobby.takeChatMessage() : std::nullopt;
 }
 
@@ -7192,18 +7874,22 @@ bool networkRuntimeHandleGameChatInput(int keyCode)
     // open. Keep the prompt in the ordinary game loop so both peers can answer
     // while exploration is still running.
     std::optional<PlayerId> proposer = networkWorldPendingWorldMapProposer();
-    PlayerId localPlayerId = launchOptions.mode == NetworkLaunchMode::Host
-        ? kHostPlayerId
-        : kGuestPlayerId;
+    PlayerId localPlayerId = networkRuntimePresentedPlayerId();
     std::optional<DirectTradeState> activeTrade
         = networkWorldDirectTradeState();
     if (!activeTrade.has_value()
         && networkWorldPhase() == SessionPhase::Exploration
         && (keyCode == KEY_LOWERCASE_T || keyCode == KEY_UPPERCASE_T)) {
-        PlayerId otherPlayer = localPlayerId == kHostPlayerId
-            ? kGuestPlayerId : kHostPlayerId;
-        std::optional<EntityId> otherActor = networkWorldFindEntity(
-            networkWorldPlayerActor(otherPlayer));
+        std::optional<EntityId> otherActor;
+        Object* self = networkWorldPlayerActor(localPlayerId);
+        for (PlayerId candidate : networkWorldPlayerIds()) {
+            Object* target = networkWorldPlayerActor(candidate);
+            if (candidate != localPlayerId && self != nullptr && target != nullptr
+                && self->elevation == target->elevation && obj_dist(self, target) == 1) {
+                otherActor = networkWorldFindEntity(target);
+                break;
+            }
+        }
         if (!otherActor.has_value()
             || !networkRuntimeBeginDirectTrade(*otherActor)) {
             char message[] = "Move next to the other player before trading.";
@@ -7317,7 +8003,7 @@ bool networkRuntimeHandleCombatInput(int keyCode)
         return false;
     }
     std::uint64_t revision = networkWorldCombatTurnRevision();
-    bool ownsTurn = networkWorldActiveCombatOwner() == kGuestPlayerId
+    bool ownsTurn = networkWorldActiveCombatOwner() == localPlayerId()
         && revision != 0;
     if (keyCode == KEY_HOME) {
         game_handle_input(keyCode, true);
@@ -7444,7 +8130,7 @@ bool networkRuntimeSubmitLocalCharacter(Object* actor)
         return false;
     }
 
-    PlayerId playerId = launchOptions.mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
+    PlayerId playerId = networkRuntimePresentedPlayerId();
     const char* actorName = critter_name(actor);
     CharacterCreationSheet sheet = characterSheetFromBuild(
         playerId,
@@ -7456,6 +8142,13 @@ bool networkRuntimeSubmitLocalCharacter(Object* actor)
         return false;
     }
 
+    if (configuredPlayers > 2 && !rosterGameplayStarted) {
+        const auto* submitted = networkRuntimeLocalSheet();
+        if (rosterLobby.state() == NetworkLobbyState::Ready) return submitted != nullptr && *submitted == sheet;
+        pendingLocalSheet = sheet;
+        pollRosterPregame();
+        return !networkRuntimeFailed();
+    }
     if (lobbyStarted && lobby.state() == NetworkLobbyState::Ready) {
         const CharacterCreationSheet* submitted = lobby.localSheet();
         return submitted != nullptr && *submitted == sheet;
@@ -7536,19 +8229,16 @@ bool networkRuntimeWaitForLobby()
             win_draw(window);
         }
 
-        if (lobbyStarted && lobby.state() == NetworkLobbyState::Ready) {
-            if (launchOptions.mode == NetworkLaunchMode::Host && !lobby.startRequested()) {
+        if (networkRuntimeLobbyReady()) {
+            if (launchOptions.mode == NetworkLaunchMode::Host && !networkRuntimeStartRequested()) {
                 networkRuntimeRequestStart();
             }
-            if (lobby.startRequested()) {
+            if (networkRuntimeStartRequested()) {
                 ready = true;
                 break;
             }
         }
-        if ((lobbyStarted && (lobby.state() == NetworkLobbyState::Rejected || lobby.state() == NetworkLobbyState::Failed))
-            || bootstrap.state() == NetworkBootstrapState::Rejected
-            || bootstrap.state() == NetworkBootstrapState::Failed
-            || game_user_wants_to_quit != 0) {
+        if (networkRuntimeFailed() || game_user_wants_to_quit != 0) {
             break;
         }
         if (get_input() == KEY_ESCAPE) {
@@ -7562,24 +8252,27 @@ bool networkRuntimeWaitForLobby()
 
 bool networkRuntimeLobbyReady()
 {
-    return launchOptions.mode == NetworkLaunchMode::Disabled
-        || (lobbyStarted && lobby.state() == NetworkLobbyState::Ready);
+    if (launchOptions.mode == NetworkLaunchMode::Disabled) return true;
+    if (configuredPlayers > 2 && !rosterGameplayStarted) return rosterLobby.state() == NetworkLobbyState::Ready;
+    return lobbyStarted && lobby.state() == NetworkLobbyState::Ready;
 }
 
 bool networkRuntimeRequestStart()
 {
-    if (launchOptions.mode != NetworkLaunchMode::Host || !lobbyStarted) {
-        return false;
+    if (launchOptions.mode != NetworkLaunchMode::Host) return false;
+    if (configuredPlayers > 2 && !rosterGameplayStarted) {
+        bool started = rosterPregameStarted && rosterLobby.requestStart();
+        if (started) pollRosterPregame();
+        return started && !networkRuntimeFailed();
     }
-    bool started = lobby.requestStart();
-    if (started) {
-        reportLobbyStatus();
-    }
+    bool started = lobbyStarted && lobby.requestStart();
+    if (started) reportLobbyStatus();
     return started;
 }
 
 bool networkRuntimeStartRequested()
 {
+    if (configuredPlayers > 2 && !rosterGameplayStarted) return rosterPregameStarted && rosterLobby.startRequested();
     return lobbyStarted && lobby.startRequested();
 }
 
@@ -7599,25 +8292,41 @@ bool networkRuntimeEnterWorld()
     }
     replicaWorldReady = false;
     if (pendingLoadedSave.has_value()) {
-        SavedPlayerSlotResolution resolution = resolveSavedPlayerSlot(*pendingLoadedSave,
-            kGuestPlayerId, bootstrap.reconnectToken(), true);
-        if ((resolution == SavedPlayerSlotResolution::ReplacementAllowed
-                && claimSavedPlayerSlot(*pendingLoadedSave, kGuestPlayerId,
-                    bootstrap.reconnectToken()) != MultiplayerSaveError::None)
-            || (resolution != SavedPlayerSlotResolution::ExactReconnect
-                && resolution != SavedPlayerSlotResolution::ReplacementAllowed)) {
-            setStatus("MULTIPLAYER WORLD FAILED: SAVED GUEST SLOT COULD NOT BE CLAIMED");
-            return false;
+        std::vector<std::pair<PlayerId, ReconnectToken>> credentials;
+        if (configuredPlayers > 2) {
+            for (const auto& peer : rosterBootstrap.peers()) credentials.emplace_back(peer.playerId, peer.reconnectToken);
+        } else credentials.emplace_back(kGuestPlayerId, bootstrap.reconnectToken());
+        for (const auto& credential : credentials) {
+            auto resolution = resolveSavedPlayerSlot(*pendingLoadedSave, credential.first, credential.second, true);
+            if ((resolution == SavedPlayerSlotResolution::ReplacementAllowed
+                    && claimSavedPlayerSlot(*pendingLoadedSave, credential.first, credential.second) != MultiplayerSaveError::None)
+                || (resolution != SavedPlayerSlotResolution::ExactReconnect
+                    && resolution != SavedPlayerSlotResolution::ReplacementAllowed)) {
+                setStatus("MULTIPLAYER WORLD FAILED: SAVED PLAYER SLOT COULD NOT BE CLAIMED");
+                return false;
+            }
         }
     }
-    if (!networkWorldEnter(launchOptions.mode, *local, *peer, !pendingLoadedSave.has_value())) {
-        setStatus("MULTIPLAYER WORLD FAILED: COULD NOT PLACE BOTH PLAYERS");
+    bool entered = configuredPlayers > 2
+        ? networkWorldEnter(launchOptions.mode, networkRuntimePresentedPlayerId(), rosterSheets, !pendingLoadedSave.has_value())
+        : networkWorldEnter(launchOptions.mode, *local, *peer, !pendingLoadedSave.has_value());
+    if (!entered) {
+        setStatus("MULTIPLAYER WORLD FAILED: COULD NOT PLACE PLAYER ROSTER");
         return false;
+    }
+    if (configuredPlayers > 2) {
+        for (PlayerId id : networkWorldPlayerIds()) {
+            auto actor = networkWorldFindEntity(networkWorldPlayerActor(id));
+            if (!actor.has_value() || !lobby.setPlayerActor(id, *actor)) {
+                networkWorldLeave();
+                return false;
+            }
+        }
     }
     if (pendingLoadedSave.has_value()) {
         bool restored = launchOptions.mode == NetworkLaunchMode::Host
             && networkWorldRestoreMultiplayerSave(*pendingLoadedSave,
-                pendingLoadedGuestActor);
+                pendingLoadedRemoteActors);
         discardPendingLoadedSave();
         if (!restored) {
             networkWorldLeave();
@@ -8202,8 +8911,7 @@ bool networkRuntimeGiveItemToPlayer(EntityId destinationActorId, EntityId itemId
     Object* actor = localPlayerActor();
     Object* destination = networkWorldFindObject(destinationActorId);
     Object* item = networkWorldFindObject(itemId);
-    Object* hostActor = networkWorldPlayerActor(kHostPlayerId);
-    Object* guestActor = networkWorldPlayerActor(kGuestPlayerId);
+    PlayerCharacterState* recipient = playerStateForActor(destination);
     std::optional<EntityId> actorId = networkWorldFindEntity(actor);
     int availableQuantity = actor != nullptr && item != nullptr
         ? item_count(actor, item)
@@ -8212,7 +8920,7 @@ bool networkRuntimeGiveItemToPlayer(EntityId destinationActorId, EntityId itemId
     if (actor == nullptr
         || destination == nullptr
         || destination == actor
-        || (destination != hostActor && destination != guestActor)
+        || recipient == nullptr
         || actor->elevation != destination->elevation
         || obj_dist(actor, destination) != 1
         || item == nullptr
@@ -8310,7 +9018,12 @@ bool networkRuntimeSubmitNpcBarter(const NpcBarterCommand& command)
         : lobby.sendLocalNpcBarter(command, networkWorldPhaseRevision());
 }
 
-PlayerId networkRuntimePresentedPlayerId() { return launchOptions.mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId; }
+PlayerId networkRuntimePresentedPlayerId()
+{
+    if (launchOptions.mode == NetworkLaunchMode::Host) return kHostPlayerId;
+    PlayerId assigned = bootstrap.localPlayerId();
+    return isSessionPlayerId(assigned) ? assigned : kGuestPlayerId;
+}
 
 bool networkRuntimeBeginNpcBarter(EntityId sellerId)
 {
@@ -8333,7 +9046,7 @@ bool networkRuntimeBeginDirectTrade(EntityId otherActorId)
 {
     if (!isValid(otherActorId) || nextDirectTradeId == 0) return false;
     PlayerId otherPlayerId;
-    for (PlayerId candidate : { kHostPlayerId, kGuestPlayerId }) {
+    for (PlayerId candidate : networkWorldPlayerIds()) {
         Object* actor = networkWorldPlayerActor(candidate);
         std::optional<EntityId> actorId = networkWorldFindEntity(actor);
         if (actorId == otherActorId) {
@@ -8843,6 +9556,11 @@ void networkRuntimeStop()
             static_cast<unsigned long long>(protocol.receivedChecksums));
     }
     lobby.stop();
+    rosterLobby.stop();
+    rosterBootstrap.stop();
+    rosterPregameStarted = rosterGameplayStarted = false;
+    rosterSheets.clear();
+    pendingRosterRecoveryRequest.reset();
     bootstrap.stop();
     discardReconnectTransport();
     reconnectTokens.invalidateAll();

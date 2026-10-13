@@ -126,7 +126,7 @@ HandshakeError encodeHandshakeMessage(const HandshakeMessage& message, ProtocolE
         if (reconnect->sessionId.value == 0) {
             return HandshakeError::InvalidSessionId;
         }
-        if (reconnect->playerId != kGuestPlayerId) {
+        if (reconnect->playerId.value < kGuestPlayerId.value || reconnect->playerId.value > kMaximumHandshakePlayers) {
             return HandshakeError::InvalidPlayerId;
         }
         if (!isValid(reconnect->reconnectToken)) {
@@ -264,7 +264,7 @@ HandshakeDecodeResult decodeHandshakeMessage(const ProtocolEnvelope& envelope)
             result.error = HandshakeError::InvalidSessionId;
             return result;
         }
-        if (reconnect.playerId != kGuestPlayerId) {
+        if (reconnect.playerId.value < kGuestPlayerId.value || reconnect.playerId.value > kMaximumHandshakePlayers) {
             result.error = HandshakeError::InvalidPlayerId;
             return result;
         }

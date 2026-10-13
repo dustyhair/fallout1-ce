@@ -34,7 +34,7 @@
 
 namespace fallout {
 
-static int obj_read_obj(Object* obj, DB_FILE* stream);
+static int obj_read_obj(Object* obj, DB_FILE* stream, bool applyMapFixups = true);
 static int obj_load_func(DB_FILE* stream);
 static void obj_fix_combat_cid_for_dude();
 static void object_fix_weapon_ammo(Object* obj);
@@ -394,7 +394,7 @@ void obj_exit()
 }
 
 // 0x47A904
-static int obj_read_obj(Object* obj, DB_FILE* stream)
+static int obj_read_obj(Object* obj, DB_FILE* stream, bool applyMapFixups)
 {
     int field_74;
 
@@ -424,6 +424,9 @@ static int obj_read_obj(Object* obj, DB_FILE* stream)
         return -1;
     }
 
+    if (!applyMapFixups) {
+        return 0;
+    }
     if (obj->pid < 0x5000010 || obj->pid > 0x5000017) {
         if (PID_TYPE(obj->pid) == 0 && !(map_data.flags & 0x01)) {
             object_fix_weapon_ammo(obj);
@@ -3364,6 +3367,104 @@ int obj_load_obj(DB_FILE* stream, Object** objectPtr, int elevation, Object* own
     *objectPtr = obj;
 
     return 0;
+}
+
+void obj_free_detached_tree(Object* object)
+{
+    if (object == nullptr) return;
+    Inventory& inventory = object->data.inventory;
+    for (int index = 0; index < inventory.length; index++) {
+        obj_free_detached_tree(inventory.items[index].item);
+    }
+    if (inventory.items != nullptr) mem_free(inventory.items);
+    mem_free(object);
+}
+
+namespace {
+
+constexpr std::size_t kMaximumDetachedObjectCount = 4096;
+constexpr std::size_t kMaximumDetachedInventoryDepth = 64;
+
+int loadDetachedObject(DB_FILE* stream, Object** result, Object* owner,
+    std::size_t depth, std::size_t& remainingObjects)
+{
+    *result = nullptr;
+    if (depth > kMaximumDetachedInventoryDepth || remainingObjects == 0) return -1;
+    remainingObjects--;
+    Object* object = nullptr;
+    if (obj_create_object(&object) != 0) return -1;
+    if (obj_read_obj(object, stream, false) != 0) {
+        // Inventory storage has not been allocated, even if its serialized
+        // count was read before a later field failed.
+        obj_destroy_object(&object);
+        return -1;
+    }
+    Inventory& inventory = object->data.inventory;
+    int itemCount = inventory.length;
+    int savedCapacity = inventory.capacity;
+    inventory = {};
+    bool valid = itemCount >= 0 && savedCapacity >= itemCount
+        && static_cast<std::size_t>(itemCount) <= remainingObjects
+        && (owner == nullptr ? PID_TYPE(object->pid) == OBJ_TYPE_CRITTER : PID_TYPE(object->pid) == OBJ_TYPE_ITEM)
+        && FID_TYPE(object->fid) == PID_TYPE(object->pid)
+        && object->frame >= 0
+        && (object->sid == -1 || (object->sid >= 0 && SID_TYPE(object->sid) < SCRIPT_TYPE_COUNT))
+        && (object->tile == -1 || hexGridTileIsValid(object->tile))
+        && elevationIsValid(object->elevation)
+        && object->rotation >= 0 && object->rotation < ROTATION_COUNT
+        && (object->flags & OBJECT_NO_SAVE) == 0;
+    if (!valid) {
+        obj_free_detached_tree(object);
+        return -1;
+    }
+    // Do not call scr_ptr: an existing SAVE.DAT script may still own a live
+    // object until the entire roster has passed preflight and is adopted.
+    object->owner = owner;
+    if (owner != nullptr) object->elevation = owner->elevation;
+    if (PID_TYPE(object->pid) == OBJ_TYPE_CRITTER) object->data.critter.combat.whoHitMe = nullptr;
+    // art_get_name resolves critter death aliases before checking the catalog
+    // index. Validate the original index before entering that code.
+    char baseName[14];
+    if (art_get_base_name(FID_TYPE(object->fid), object->fid & 0xFFF, baseName) != 0) {
+        obj_free_detached_tree(object);
+        return -1;
+    }
+    obj_fix_violence_settings(&object->fid);
+    if (!art_fid_valid(object->fid)) {
+        obj_free_detached_tree(object);
+        return -1;
+    }
+    if (itemCount != 0) {
+        inventory.items = static_cast<InventoryItem*>(mem_malloc(sizeof(InventoryItem) * itemCount));
+        if (inventory.items == nullptr) {
+            obj_free_detached_tree(object);
+            return -1;
+        }
+        inventory.capacity = itemCount;
+        for (int index = 0; index < itemCount; index++) {
+            InventoryItem& item = inventory.items[index];
+            item.item = nullptr;
+            if (db_freadInt(stream, &item.quantity) != 0 || item.quantity <= 0
+                || loadDetachedObject(stream, &item.item, object, depth + 1, remainingObjects) != 0) {
+                obj_free_detached_tree(object);
+                return -1;
+            }
+            inventory.length++;
+        }
+    }
+    *result = object;
+    return 0;
+}
+
+} // namespace
+
+int obj_load_obj_detached(DB_FILE* stream, Object** objectPtr)
+{
+    if (objectPtr == nullptr) return -1;
+    *objectPtr = nullptr;
+    if (stream == nullptr) return -1;
+    std::size_t remainingObjects = kMaximumDetachedObjectCount;
+    return loadDetachedObject(stream, objectPtr, nullptr, 0, remainingObjects);
 }
 
 // 0x47EC80

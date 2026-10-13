@@ -91,6 +91,11 @@ char* object_description(Object* obj);
 void obj_preload_art_cache(int flags);
 int obj_save_obj(DB_FILE* stream, Object* object);
 int obj_load_obj(DB_FILE* stream, Object** objectPtr, int elevation, Object* owner);
+// Multiplayer staging keeps the tree off map and leaves script/queue owners
+// untouched. Serialized SIDs are retained for binding during adoption.
+int obj_load_obj_detached(DB_FILE* stream, Object** objectPtr);
+// Only for trees produced by obj_load_obj_detached that have not been adopted.
+void obj_free_detached_tree(Object* object);
 int obj_save_dude(DB_FILE* stream);
 int obj_load_dude(DB_FILE* stream);
 void obj_fix_violence_settings(int* fid);

@@ -38,6 +38,7 @@ public:
     bool startRequested() const { return _startRequested; }
     // Handoff is allowed only after the host's start broadcast.
     std::unique_ptr<Transport> takeTransport(PlayerId playerId);
+    std::optional<NetworkPeerStream> takePeerStream(PlayerId playerId);
 
 private:
     enum class MessageType : std::uint8_t {

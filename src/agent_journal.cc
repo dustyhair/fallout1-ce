@@ -371,6 +371,12 @@ void agentJournalWriteWorldState(const AgentJournalWorldState& state)
                << ",\"text\":" << jsonString(entry.text.c_str()) << '}';
     }
     fields << ']';
+    fields << ",\"local_player_id\":" << state.localPlayerId << ",\"players\":[";
+    for (std::size_t index = 0; index < state.players.size(); ++index) {
+        if (index != 0) fields << ',';
+        fields << actorJson(state.players[index]);
+    }
+    fields << ']';
     fields << ",\"host\":" << actorJson(state.host)
            << ",\"guest\":" << actorJson(state.guest)
            << ",\"local_inventory\":[";

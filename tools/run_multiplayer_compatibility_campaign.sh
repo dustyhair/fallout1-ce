@@ -49,7 +49,9 @@ for role in host guest; do
     ln -s "$data_root/critter.dat" "$role_root/critter.dat"
 done
 
-base_port=${FALLOUT_CAMPAIGN_BASE_PORT:-46500}
+# Keep fixture listeners below common ephemeral client port ranges. A client
+# from an earlier scenario can otherwise occupy a later scenario's host port.
+base_port=${FALLOUT_CAMPAIGN_BASE_PORT:-26500}
 scenario_index=0
 summary="$output_root/summary.tsv"
 printf 'scenario\thost_status\tguest_status\tresult\n' > "$summary"

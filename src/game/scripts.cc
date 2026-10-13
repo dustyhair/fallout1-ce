@@ -417,7 +417,7 @@ int new_obj_id()
         ptr = obj_find_first();
 
         while (ptr) {
-            if (cur_id == ptr->id) {
+            if (inven_find_id(ptr, cur_id) != nullptr) {
                 break;
             }
 
@@ -428,8 +428,6 @@ int new_obj_id()
     if (cur_id >= 18000) {
         debug_printf("\n    ERROR: new_obj_id() !!!! Picked PLAYER ID!!!!");
     }
-
-    cur_id++;
 
     return cur_id;
 }

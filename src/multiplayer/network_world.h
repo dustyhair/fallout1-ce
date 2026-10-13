@@ -2,6 +2,7 @@
 #define FALLOUT_MULTIPLAYER_NETWORK_WORLD_H_
 
 #include <optional>
+#include <functional>
 #include <string>
 #include <utility>
 
@@ -47,8 +48,12 @@ bool networkWorldPrepareExplosiveTimerSmoke();
 bool networkWorldEnter(NetworkLaunchMode mode,
     const CharacterCreationSheet& localSheet,
     const CharacterCreationSheet& peerSheet, bool seedStartingKit = true);
+bool networkWorldEnter(NetworkLaunchMode mode, PlayerId localPlayerId,
+    const std::vector<CharacterCreationSheet>& sheets, bool seedStartingKit = true);
 bool networkWorldRestoreMultiplayerSave(const MultiplayerSaveSidecar& sidecar,
     Object* savedGuestActor);
+bool networkWorldRestoreMultiplayerSave(const MultiplayerSaveSidecar& sidecar,
+    const std::vector<std::pair<PlayerId, Object*>>& savedRemoteActors);
 bool networkWorldBeginEnding();
 const StoryPresentationState& networkWorldStory();
 bool networkWorldBeginStory(StoryPresentationState state);
@@ -71,6 +76,7 @@ bool networkWorldApplyPeerWorldMapArrival(const WorldMapArrivedEvent& arrival);
 bool networkWorldApplyPeerSceneryTransition(const SceneryTransitionedEvent& transition);
 bool networkWorldApplyPeerRest(const RestStateChangedEvent& rest);
 int networkWorldPendingRestMinutes();
+std::vector<PlayerId> networkWorldRestReadyPlayers();
 std::string networkWorldPendingRestProposerName();
 bool networkWorldLocalRestProposal();
 PlayerId networkWorldPendingRestProposer();
@@ -191,6 +197,7 @@ bool networkWorldCombatRunInitialAttack(Object* actor);
 bool networkWorldCombatBeginRound(Object* const* actors, int count);
 bool networkWorldCombatTurnMatches(const Object* actor);
 bool networkWorldCombatActionResolving();
+bool networkWorldRunStoryResolverSmoke(const std::function<bool()>& presentation);
 void networkWorldCombatCompleteTurn(Object* actor, std::uint64_t expectedRevision);
 void networkWorldCombatSetPlayerConnected(PlayerId playerId, bool connected);
 void networkWorldCombatTick();
@@ -207,6 +214,14 @@ MultiplayerSaveError networkWorldCaptureMultiplayerSave(
     std::uint64_t saveDatDigest,
     const ReconnectToken& guestReconnectToken,
     MultiplayerSaveSidecar& sidecar);
+MultiplayerSaveError networkWorldCaptureMultiplayerSave(
+    std::uint64_t generation, std::uint64_t saveDatDigest,
+    const std::vector<std::pair<PlayerId, ReconnectToken>>& reconnectTokens,
+    MultiplayerSaveSidecar& sidecar);
+bool networkWorldRunRosterCombatSmokeTest();
+bool networkWorldRunRosterSmokeTest(bool mapTravel = false);
+std::vector<PlayerId> networkWorldPlayerIds();
+PlayerId networkWorldLocalPlayerId();
 void networkWorldLeave();
 bool networkWorldActive();
 bool networkWorldReplicaSessionActive();

@@ -1,0 +1,714 @@
+#include <array>
+#include <chrono>
+#include <functional>
+#include <iostream>
+#include <stdexcept>
+#include <thread>
+
+#include "multiplayer/gameplay_wire.h"
+#include "multiplayer/host_roster_bootstrap.h"
+#include "multiplayer/roster_network_lobby.h"
+
+using namespace fallout::multiplayer;
+
+namespace {
+
+void expect(bool condition, const char* message)
+{
+    if (!condition) throw std::runtime_error(message);
+}
+
+bool waitUntil(const std::function<void()>& poll, const std::function<bool()>& done)
+{
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    do {
+        poll();
+        if (done()) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
+    return false;
+}
+
+CharacterCreationSheet character(PlayerId id)
+{
+    CharacterCreationSheet result;
+    result.playerId = id;
+    result.name = "Player " + std::to_string(id.value);
+    result.primaryStats = { 5, 5, 5, 5, 5, 5, 10 };
+    result.taggedSkills = { fallout::SKILL_SMALL_GUNS, fallout::SKILL_FIRST_AID, fallout::SKILL_SPEECH };
+    return result;
+}
+
+struct Party {
+    SessionId session { 987654321 };
+    HostRosterBootstrap admission;
+    std::array<NetworkBootstrap, 3> joining;
+    RosterNetworkLobby pregameHost;
+    std::array<RosterNetworkLobby, 3> pregameGuests;
+    NetworkLobby host;
+    std::array<NetworkLobby, 3> guests;
+    std::array<Transport*, 3> guestWires {};
+
+    explicit Party(bool queueChatAtHandoff = false)
+    {
+        constexpr std::uint64_t digest = 7654321;
+        expect(admission.start(0, digest, session), "real TLS gameplay admission listens");
+        NetworkLaunchOptions options;
+        options.mode = NetworkLaunchMode::Join;
+        options.address = "127.0.0.1";
+        options.port = admission.port();
+        options.expectedHostIdentity = admission.identity();
+        for (auto& guest : joining) {
+            expect(guest.start(options, digest, {}, 5000, 4), "guest begins pinned TLS admission");
+            admission.poll();
+        }
+        expect(waitUntil([&] {
+            admission.poll();
+            for (auto& guest : joining) guest.poll();
+        }, [&] {
+            for (auto& guest : joining) if (guest.state() != NetworkBootstrapState::Connected) return false;
+            return true;
+        }), "all guests admitted over independent TLS streams");
+        expect(pregameHost.startHost(session, 4), "canonical pregame host starts");
+        expect(pregameHost.submitLocalSheet(character(kHostPlayerId)) == CharacterLobbyError::None,
+            "pregame host submits canonical character");
+        for (std::size_t index = 0; index < joining.size(); index++) {
+            PlayerId id = joining[index].localPlayerId();
+            auto peer = admission.takePeer(id);
+            expect(peer.has_value() && pregameHost.attachPeer(id, std::move(peer->transport)),
+                "pregame host attaches admitted stream");
+            expect(pregameGuests[index].startGuest(session, id, 4, joining[index].takeTransport()),
+                "pregame guest attaches admitted stream");
+            expect(pregameGuests[index].submitLocalSheet(character(id)) == CharacterLobbyError::None,
+                "pregame guest submits its canonical character");
+        }
+        auto pollPregame = [&] {
+            pregameHost.poll();
+            for (auto& guest : pregameGuests) guest.poll();
+        };
+        expect(waitUntil(pollPregame, [&] {
+            if (pregameHost.state() != NetworkLobbyState::Ready) return false;
+            for (auto& guest : pregameGuests) if (guest.state() != NetworkLobbyState::Ready) return false;
+            return true;
+        }), "canonical four-player pregame becomes ready");
+        if (queueChatAtHandoff)
+            expect(pregameGuests[2].sendChatMessage("Chat before host start"), "guest queues chat at gameplay handoff boundary");
+        expect(pregameHost.requestStart(), "pregame host broadcasts start");
+        expect(waitUntil(pollPregame, [&] {
+            for (auto& guest : pregameGuests) if (!guest.startRequested()) return false;
+            return true;
+        }), "every guest consumes pregame start before gameplay handoff");
+
+        std::vector<CharacterCreationSheet> sheets;
+        std::vector<NetworkPeerStream> streams;
+        for (std::uint32_t id = 1; id <= 4; id++) sheets.push_back(*pregameHost.sheet(PlayerId { id }));
+        for (std::size_t index = 0; index < joining.size(); index++) {
+            auto peer = pregameHost.takePeerStream(joining[index].localPlayerId());
+            auto server = pregameGuests[index].takePeerStream(kHostPlayerId);
+            expect(peer.has_value() && server.has_value(), "pregame handoff preserves stream metadata");
+            expect(peer->nextSendSequence > 2 && server->nextReceiveSequence == peer->nextSendSequence,
+                "pregame envelope counters continue into gameplay");
+            guestWires[index] = server->transport.get();
+            expect(guests[index].startRosterGuest(session, joining[index].localPlayerId(), sheets, std::move(*server)),
+                "gameplay guest starts from canonical roster and existing stream");
+            streams.push_back(std::move(*peer));
+        }
+        expect(host.startRosterHost(session, sheets, std::move(streams)),
+            "gameplay host starts with three independent admitted streams");
+    }
+
+    void poll()
+    {
+        host.poll();
+        for (auto& guest : guests) guest.poll();
+    }
+
+    NetworkLobby& guest(PlayerId id)
+    {
+        for (auto& value : guests) if (value.localPlayerId() == id) return value;
+        throw std::runtime_error("guest ID missing from fixture");
+    }
+
+    Transport& wire(PlayerId id)
+    {
+        for (std::size_t index = 0; index < guests.size(); index++)
+            if (guests[index].localPlayerId() == id) return *guestWires[index];
+        throw std::runtime_error("guest wire missing from fixture");
+    }
+
+    WorldSnapshot checkpoint() const
+    {
+        WorldSnapshot snapshot;
+        snapshot.phase = SessionPhase::Exploration;
+        snapshot.phaseRevision = 1;
+        snapshot.mapId = 0;
+        snapshot.lastIncludedEvent = host.latestAuthoritativeEvent();
+        for (std::uint32_t id = 1; id <= 4; id++) {
+            ActorSnapshot actor;
+            actor.entityId = EntityId { id };
+            actor.ownerId = PlayerId { id };
+            actor.tile = 20000 + static_cast<int>(id);
+            actor.elevation = 0;
+            actor.rotation = 0;
+            actor.hitPoints = 30;
+            actor.fid = 0x01000000;
+            snapshot.actors.push_back(actor);
+        }
+        return snapshot;
+    }
+};
+
+void reattachGuest(Party& party, PlayerId playerId, EventSequence lastApplied)
+{
+    auto& guest = party.guest(playerId);
+    expect(party.admission.markPeerDisconnected(playerId)
+            && party.admission.setLatestEvent(party.host.latestAuthoritativeEvent()),
+        "gameplay exposes the disconnected reconnecting slot and current journal cursor to admission");
+    ReconnectToken credential;
+    for (const auto& admitted : party.joining)
+        if (admitted.localPlayerId() == playerId) credential = admitted.reconnectToken();
+    auto resumed = connectTcp("127.0.0.1", party.admission.port(), 5000, party.admission.identity());
+    expect(static_cast<bool>(resumed), "reconnecting guest reconnects to the same pinned TLS listener");
+    ProtocolEnvelope reconnectHello;
+    reconnectHello.sequence = 1;
+    expect(encodeHandshakeMessage(ReconnectHello { party.session, playerId, credential, lastApplied }, reconnectHello)
+            == HandshakeError::None,
+        "reconnecting guest reconnect credential encodes");
+    Packet handshake;
+    expect(encodeEnvelope(reconnectHello, handshake) == ProtocolError::None
+            && resumed.transport->send(std::move(handshake)) == TransportSendResult::Sent,
+        "reconnecting guest sends authenticated reconnect credential");
+    std::optional<Packet> response;
+    expect(waitUntil([&] { party.admission.poll(); response = resumed.transport->receive(); },
+               [&] { return response.has_value(); }), "same-host TLS reconnect returns handshake response");
+    auto envelope = decodeEnvelope(*response);
+    expect(static_cast<bool>(envelope), "reconnect welcome envelope decodes");
+    auto welcomeMessage = decodeHandshakeMessage(envelope.envelope);
+    auto welcome = std::get_if<ReconnectWelcome>(&welcomeMessage.message);
+    expect(welcomeMessage && welcome != nullptr && welcome->sessionId == party.session
+            && welcome->latestEvent == party.host.latestAuthoritativeEvent() && resumed.transport->peerIdentity() == party.admission.identity(),
+        "reconnect authenticates the original host and canonical event boundary");
+    auto accepted = party.admission.takeReconnectPeer();
+    expect(accepted.has_value() && accepted->playerId == playerId && accepted->lastAppliedEvent == lastApplied,
+        "same-host admission retains reconnecting slot and its applied cursor");
+    expect(party.host.reattachPeerTransport(NetworkPeerStream { playerId, std::move(accepted->transport) }),
+        "host attaches authenticated replacement to the reconnecting slot only");
+    expect(guest.reattachTransport(std::move(resumed.transport)), "reconnecting guest resends its retained intent");
+    expect(guest.beginReconnectRecovery(lastApplied)
+            && party.host.queueRecovery(playerId, lastApplied),
+        "reconnecting guest recovery is tagged with its own applied cursor");
+}
+
+void applyEvents(Party& party, std::uint64_t last, std::array<std::uint64_t, 3>& applied)
+{
+    expect(waitUntil([&] {
+        party.poll();
+        for (std::size_t index = 0; index < party.guests.size(); index++) {
+            while (auto event = party.guests[index].takePeerEvent()) {
+                expect(event->sequence.value == applied[index] + 1, "each guest sees one canonical event sequence");
+                expect(party.guests[index].confirmPeerEventApplied(event->sequence), "guest acknowledges canonical event application");
+                applied[index] = event->sequence.value;
+            }
+        }
+    }, [&] {
+        for (auto sequence : applied) if (sequence != last) return false;
+        return true;
+    }), "all guests apply the same host event sequence");
+}
+
+void testCommandsEventsCheckpointsAndTargetedRecovery()
+{
+    Party party;
+    for (auto& guest : party.guests) expect(guest.sendLocalFacing(static_cast<int>(guest.localPlayerId().value)),
+        "each guest submits its first independent command sequence");
+    std::vector<GameCommand> commands;
+    expect(waitUntil([&] {
+        party.poll();
+        while (auto command = party.host.takePeerCommand()) commands.push_back(std::move(*command));
+    }, [&] { return commands.size() == 3; }), "host receives commands from all three authenticated streams");
+    for (const auto& command : commands) {
+        expect(command.sequence.value == 1 && command.actorId.value == command.playerId.value,
+            "same command number belongs to independent players");
+        AuthoritativeCommandResult outcome;
+        outcome.result = { command.sequence, CommandStatus::Accepted, CommandRejection::None, {}, 0 };
+        outcome.event = GameEvent { {}, command.sequence,
+            ActorFacingChangedEvent { command.actorId, std::get<FaceCommand>(command.payload).rotation } };
+        expect(party.host.sendCommandOutcome(command.playerId, std::move(outcome)),
+            "host targets result to command origin and broadcasts effect");
+    }
+    std::array<bool, 3> results {};
+    expect(waitUntil([&] {
+        party.poll();
+        for (std::size_t index = 0; index < party.guests.size(); index++) {
+            if (auto result = party.guests[index].takeCommandResult()) {
+                expect(!results[index] && result->commandSequence.value == 1,
+                    "guest receives exactly its own command result");
+                results[index] = true;
+            }
+        }
+    }, [&] { return results[0] && results[1] && results[2]; }), "all origins receive independent results");
+    std::array<std::uint64_t, 3> applied {};
+    applyEvents(party, 3, applied);
+    expect(party.host.sendLocalFacing(1), "host local command broadcasts to all guest streams");
+    applyEvents(party, 4, applied);
+    expect(waitUntil([&] { party.poll(); }, [&] {
+        for (std::uint32_t id = 2; id <= 4; id++)
+            if (party.host.acknowledgedEvent(PlayerId { id }).value != 4) return false;
+        return true;
+    }), "host tracks application cursor separately for each guest");
+
+    WorldSnapshot snapshot = party.checkpoint();
+    expect(party.host.sendAuthoritativeState(snapshot), "complete four-player checkpoint broadcasts");
+    std::array<bool, 3> checkpoints {};
+    expect(waitUntil([&] {
+        party.poll();
+        for (std::size_t index = 0; index < party.guests.size(); index++) {
+            if (auto state = party.guests[index].takeAuthoritativeState()) {
+                expect(state->actors.size() == 4 && state->lastIncludedEvent.value == 4,
+                    "each checkpoint contains the complete four-player roster");
+                expect(party.guests[index].confirmSnapshotApplied(state->lastIncludedEvent),
+                    "each guest independently acknowledges checkpoint application");
+                checkpoints[index] = true;
+            }
+        }
+    }, [&] { return checkpoints[0] && checkpoints[1] && checkpoints[2]; }), "every guest receives complete checkpoint");
+
+    expect(party.guest(PlayerId { 3 }).requestRecovery(EventSequence { 4 }), "one guest requests recovery");
+    std::optional<PeerRecoveryRequest> request;
+    expect(waitUntil([&] { party.poll(); request = party.host.takePeerRecoveryRequest(); },
+               [&] { return request.has_value(); }), "recovery retains requesting peer identity");
+    expect(request->playerId == PlayerId { 3 } && request->lastApplied.value == 4,
+        "recovery cursor is attributed to its authenticated stream");
+    expect(party.host.sendRecovery(request->playerId, request->lastApplied, snapshot),
+        "recovery completion targets only the requesting guest");
+    expect(waitUntil([&] { party.poll(); }, [&] { return !party.guest(PlayerId { 3 }).recoveryInProgress(); }),
+        "targeted recovery completes without disturbing other streams");
+    for (auto& guest : party.guests) expect(guest.state() == NetworkLobbyState::Ready, "unrequested recovery completion reaches no other guest");
+
+    WorldSnapshot presentation = party.checkpoint();
+    presentation.phase = SessionPhase::Ending;
+    presentation.phaseRevision = 9;
+    presentation.story.active = true;
+    presentation.story.revision = 42;
+    expect(party.host.sendAuthoritativeState(presentation), "host publishes story and ending revisions before confirmations");
+    for (auto& guest : party.guests) {
+        expect(guest.confirmStoryPresentationCompleted(42), "every player acknowledges presentation");
+        expect(guest.confirmSessionEndingApplied(9), "every player acknowledges ending");
+    }
+    std::vector<StoryPresentationCompletion> stories;
+    expect(waitUntil([&] {
+        party.poll();
+        while (auto story = party.host.takeStoryPresentationCompleted()) stories.push_back(*story);
+    }, [&] { return stories.size() == 3 && party.host.acknowledgedEndingPhaseRevision() == 9; }),
+        "presentation and ending acknowledgements keep each source identity");
+    for (std::uint32_t id = 2; id <= 4; id++) expect(party.host.acknowledgedEndingPhaseRevision(PlayerId { id }) == 9,
+        "ending acknowledgement is tracked per guest");
+
+    expect(party.guest(PlayerId { 2 }).disconnectForReconnect(), "one guest disconnects independently");
+    expect(waitUntil([&] { party.poll(); }, [&] { return !party.host.peerConnected(PlayerId { 2 }); }),
+        "host observes that guest disconnection");
+    expect(party.host.state() == NetworkLobbyState::Ready && party.host.connectedPeerIds().size() == 2,
+        "independent disconnect leaves host and remaining guests ready");
+    expect(party.host.sendLocalFacing(2), "host continues authority after one guest disconnects");
+    for (std::uint32_t id = 3; id <= 4; id++) {
+        std::optional<GameEvent> event;
+        expect(waitUntil([&] { party.poll(); event = party.guest(PlayerId { id }).takePeerEvent(); },
+                   [&] { return event.has_value(); }), "remaining guest receives continued authority");
+        expect(event->sequence.value == 5, "disconnect preserves shared canonical event sequence");
+    }
+    expect(party.host.replayAfter(EventSequence {}).events.size() == 5,
+        "disconnected guest does not discard shared recovery journal");
+}
+
+void sendSpoof(Party& party, PlayerId source, PlayerId claimed, EntityId actor)
+{
+    GameCommand command { CommandSequence { 1 }, claimed, actor, SessionPhase::Exploration, 1, FaceCommand { 1 } };
+    ProtocolEnvelope envelope;
+    envelope.sessionId = party.session;
+    envelope.sequence = party.guest(source).nextSendSequence();
+    expect(encodeGameCommand(command, envelope) == GameplayWireError::None, "spoof fixture command encodes");
+    Packet packet;
+    expect(encodeEnvelope(envelope, packet) == ProtocolError::None, "spoof fixture envelope encodes");
+    expect(party.wire(source).send(std::move(packet)) == TransportSendResult::Sent, "spoof fixture sends on assigned stream");
+    expect(waitUntil([&] { party.poll(); }, [&] { return !party.host.peerConnected(source); }),
+        "spoof closes only the offending stream");
+    expect(party.host.state() == NetworkLobbyState::Ready && !party.host.takePeerCommand().has_value(),
+        "spoof never enters authority command queue");
+    expect(party.host.connectedPeerIds().size() == 2, "spoof leaves other player streams connected");
+}
+
+void testSourceAndActorAuthentication()
+{
+    Party falsePlayer;
+    sendSpoof(falsePlayer, PlayerId { 3 }, PlayerId { 4 }, EntityId { 4 });
+    Party falseActor;
+    sendSpoof(falseActor, PlayerId { 3 }, PlayerId { 3 }, EntityId { 4 });
+    Party mapped;
+    for (std::uint32_t id = 1; id <= 4; id++) {
+        expect(mapped.host.setPlayerActor(PlayerId { id }, EntityId { id + 10 }), "host binds native actor identity");
+        for (auto& guest : mapped.guests)
+            expect(guest.setPlayerActor(PlayerId { id }, EntityId { id + 10 }), "guest binds native actor identity");
+    }
+    expect(mapped.guest(PlayerId { 4 }).sendLocalFacing(1), "fourth player uses its bound native actor");
+    std::optional<GameCommand> command;
+    expect(waitUntil([&] { mapped.poll(); command = mapped.host.takePeerCommand(); },
+               [&] { return command.has_value(); }), "bound native actor passes stream authentication");
+    expect(command->playerId == PlayerId { 4 } && command->actorId == EntityId { 14 },
+        "seat identity and native actor identity are independently retained");
+    AuthoritativeCommandResult outcome;
+    outcome.result = { command->sequence, CommandStatus::Accepted, CommandRejection::None, {}, 0 };
+    outcome.event = GameEvent { {}, command->sequence, ActorFacingChangedEvent { command->actorId, 1 } };
+    expect(mapped.host.sendCommandOutcome(PlayerId { 4 }, std::move(outcome)), "bound actor effect broadcasts canonically");
+    std::array<std::uint64_t, 3> applied {};
+    applyEvents(mapped, 1, applied);
+}
+
+void testAcknowledgementSpoofAndCommandQueueBounds()
+{
+    Party falseAcknowledgement;
+    expect(falseAcknowledgement.host.sendLocalFacing(1), "ACK spoof fixture produces authority event");
+    ProtocolEnvelope spoof;
+    spoof.kind = MessageKind::Snapshot;
+    spoof.sessionId = falseAcknowledgement.session;
+    spoof.sequence = falseAcknowledgement.guest(PlayerId { 3 }).nextSendSequence();
+    spoof.payload = { 0, 4, 4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1 };
+    Packet packet;
+    expect(encodeEnvelope(spoof, packet) == ProtocolError::None
+        && falseAcknowledgement.wire(PlayerId { 3 }).send(std::move(packet)) == TransportSendResult::Sent,
+        "third guest sends an ACK claiming fourth guest identity");
+    expect(waitUntil([&] { falseAcknowledgement.poll(); },
+               [&] { return !falseAcknowledgement.host.peerConnected(PlayerId { 3 }); }),
+        "ACK impersonation closes only the offending stream");
+    expect(falseAcknowledgement.host.acknowledgedEvent(PlayerId { 4 }).value == 0
+            && falseAcknowledgement.host.state() == NetworkLobbyState::Ready
+            && falseAcknowledgement.host.connectedPeerIds().size() == 2,
+        "ACK impersonation cannot advance another guest's application cursor");
+
+    Party flooded;
+    expect(flooded.guest(PlayerId { 2 }).sendLocalFacing(1), "honest guest queues a command alongside flooding peer");
+    const auto firstSequence = flooded.guest(PlayerId { 3 }).nextSendSequence();
+    for (std::uint64_t index = 0; index < 65; index++) {
+        GameCommand command { CommandSequence { index + 1 }, PlayerId { 3 }, EntityId { 3 },
+            SessionPhase::Exploration, 1, FaceCommand { 1 } };
+        ProtocolEnvelope envelope;
+        envelope.sessionId = flooded.session;
+        envelope.sequence = firstSequence + index;
+        expect(encodeGameCommand(command, envelope) == GameplayWireError::None, "flooding command encodes");
+        expect(encodeEnvelope(envelope, packet) == ProtocolError::None
+                && flooded.wire(PlayerId { 3 }).send(std::move(packet)) == TransportSendResult::Sent,
+            "flooding peer submits bounded command fixture");
+    }
+    expect(waitUntil([&] { flooded.poll(); }, [&] { return !flooded.host.peerConnected(PlayerId { 3 }); }),
+        "per-peer pending command overflow closes flooding stream");
+    std::size_t honest = 0;
+    std::size_t malicious = 0;
+    while (auto command = flooded.host.takePeerCommand()) {
+        if (command->playerId == PlayerId { 2 }) honest++;
+        else if (command->playerId == PlayerId { 3 }) malicious++;
+    }
+    expect(honest == 1 && malicious == 64 && flooded.host.connectedPeerIds().size() == 2
+            && flooded.host.peerError(PlayerId { 3 }) == NetworkLobbyError::UnexpectedMessage,
+        "one peer's command quota preserves other guests and their queued intents");
+}
+
+void testRosterCredentials()
+{
+    ReconnectTokenRegistry registry(SessionId { 99 });
+    std::array<ReconnectToken, 4> tokens;
+    for (std::uint32_t id = 1; id <= 4; id++) {
+        expect(generateReconnectToken(tokens[id - 1]), "roster reconnect token generates");
+        expect(registry.install(PlayerId { id }, tokens[id - 1]) == ReconnectTokenError::None,
+            "all four reserved player IDs accept reconnect credentials");
+        expect(registry.validate(SessionId { 99 }, PlayerId { id }, tokens[id - 1]),
+            "credential authenticates its reserved player ID");
+    }
+    expect(!registry.validate(SessionId { 99 }, PlayerId { 3 }, tokens[3])
+        && !registry.validate(SessionId { 99 }, PlayerId { 4 }, tokens[2]),
+        "third and fourth player credentials cannot claim each other's slots");
+    expect(!registry.validate(SessionId { 100 }, PlayerId { 4 }, tokens[3]),
+        "player credential cannot cross session boundary");
+    expect(registry.install(PlayerId { 5 }, tokens[0]) == ReconnectTokenError::InvalidPlayer,
+        "credential registry stays bounded at four players");
+}
+
+void testPregameChatHandoff()
+{
+    Party party(true);
+    std::array<std::optional<LobbyChatMessage>, 4> messages;
+    expect(waitUntil([&] {
+        party.poll();
+        if (!messages[0]) messages[0] = party.host.takeChatMessage();
+        for (std::size_t index = 0; index < party.guests.size(); index++)
+            if (!messages[index + 1]) messages[index + 1] = party.guests[index].takeChatMessage();
+    }, [&] {
+        for (const auto& message : messages) if (!message.has_value()) return false;
+        return true;
+    }), "chat queued before start crosses handoff and reaches every gameplay stream");
+    for (const auto& message : messages)
+        expect(message->playerId == party.guests[2].localPlayerId() && message->text == "Chat before host start",
+            "handoff chat retains authenticated source and text");
+    expect(party.host.state() == NetworkLobbyState::Ready && party.host.connectedPeerIds().size() == 3,
+        "queued pregame chat does not disconnect a valid guest");
+}
+
+void testTargetedCompleteSnapshotRecovery()
+{
+    Party party;
+    GameEvent equipment;
+    equipment.causedBy = CommandSequence { 1 };
+    equipment.payload = EquipmentChangedEvent { EntityId { 4 } };
+    expect(party.host.publishDeferredEvent(equipment), "native equipment effect creates snapshot-required recovery history");
+    expect(party.guest(PlayerId { 2 }).requestRecovery(EventSequence {}), "second guest requests missing native effect recovery");
+    std::optional<PeerRecoveryRequest> request;
+    expect(waitUntil([&] { party.poll(); request = party.host.takePeerRecoveryRequest(); },
+               [&] { return request.has_value(); }), "native effect recovery retains second guest attribution");
+    expect(request->playerId == PlayerId { 2 }
+            && party.host.sendRecovery(request->playerId, request->lastApplied, party.checkpoint()),
+        "host sends complete four-actor recovery snapshot only to requesting second guest");
+    std::optional<WorldSnapshot> snapshot;
+    expect(waitUntil([&] {
+        party.poll();
+        if (!snapshot) snapshot = party.guest(PlayerId { 2 }).takePeerSnapshot();
+    }, [&] { return snapshot.has_value() && !party.guest(PlayerId { 2 }).recoveryInProgress(); }),
+        "second guest receives complete native effect snapshot and recovery completion");
+    expect(snapshot->actors.size() == 4 && snapshot->lastIncludedEvent.value == 1
+            && party.guest(PlayerId { 2 }).confirmSnapshotApplied(snapshot->lastIncludedEvent),
+        "second guest confirms reconstructed four-player snapshot boundary");
+    for (std::uint32_t id = 3; id <= 4; id++)
+        expect(party.guest(PlayerId { id }).state() == NetworkLobbyState::Ready
+                && !party.guest(PlayerId { id }).takePeerSnapshot().has_value(),
+            "nonrequesting guests receive no unsolicited recovery snapshot");
+    expect(waitUntil([&] { party.poll(); }, [&] { return party.host.acknowledgedEvent(PlayerId { 2 }).value == 1; }),
+        "complete recovery snapshot advances only second guest acknowledgement cursor");
+    expect(party.host.acknowledgedEvent(PlayerId { 3 }).value == 0
+        && party.host.acknowledgedEvent(PlayerId { 4 }).value == 0,
+        "snapshot recovery never impersonates another guest acknowledgement");
+}
+
+void testPendingCommandReconnect()
+{
+    Party party;
+    expect(party.host.sendLocalFacing(1), "reconnect fixture begins shared event history");
+    std::array<std::uint64_t, 3> applied {};
+    applyEvents(party, 1, applied);
+    auto& guest = party.guest(PlayerId { 4 });
+    expect(guest.sendLocalFacing(2), "fourth guest retains unconfirmed command intent");
+    std::optional<GameCommand> command;
+    expect(waitUntil([&] { party.poll(); command = party.host.takePeerCommand(); },
+               [&] { return command.has_value(); }), "host accepts fourth guest command before disconnect");
+    expect(guest.disconnectForReconnect(), "fourth guest disconnects before command result delivery");
+    expect(waitUntil([&] { party.poll(); }, [&] { return !party.host.peerConnected(PlayerId { 4 }); }),
+        "only fourth guest stream closes");
+    AuthoritativeCommandResult outcome;
+    outcome.result = { command->sequence, CommandStatus::Accepted, CommandRejection::None, {}, 0 };
+    outcome.event = GameEvent { {}, command->sequence, ActorFacingChangedEvent { command->actorId, 2 } };
+    expect(party.host.sendCommandOutcome(PlayerId { 4 }, outcome),
+        "host journals disconnected origin's effect and delivers it to remaining guests");
+    expect(party.host.latestAuthoritativeEvent().value == 2, "disconnected origin effect has one canonical sequence");
+
+    reattachGuest(party, PlayerId { 4 }, EventSequence { 1 });
+    command.reset();
+    expect(waitUntil([&] { party.poll(); command = party.host.takePeerCommand(); },
+               [&] { return command.has_value(); }), "retained command arrives on fourth guest replacement stream");
+    expect(command->playerId == PlayerId { 4 } && command->sequence.value == 1,
+        "replacement preserves player identity and original command sequence");
+    outcome.result.firstEventSequence = EventSequence { 2 };
+    outcome.result.eventCount = 1;
+    outcome.replayed = true;
+    expect(party.host.sendCommandOutcome(PlayerId { 4 }, outcome), "replayed authority result targets fourth guest without repeating effect");
+    auto request = party.host.takePeerRecoveryRequest();
+    WorldSnapshot recoveredState = party.checkpoint();
+    for (auto& actor : recoveredState.actors) {
+        if (actor.ownerId == PlayerId { 4 }) actor.rotation = 2;
+        else if (actor.ownerId == kHostPlayerId) actor.rotation = 1;
+    }
+    expect(request.has_value() && request->playerId == PlayerId { 4 }
+        && party.host.sendRecovery(request->playerId, request->lastApplied, recoveredState),
+        "recovery restores complete native state only to the fourth slot");
+    std::optional<CommandResult> result;
+    std::optional<WorldSnapshot> state;
+    expect(waitUntil([&] {
+        party.poll();
+        if (!result) result = guest.takeCommandResult();
+        if (!state) state = guest.takePeerSnapshot();
+    }, [&] { return result.has_value() && state.has_value() && !guest.recoveryInProgress(); }),
+        "fourth guest receives replayed result and canonical complete native state");
+    expect(result->commandSequence.value == 1 && state->lastIncludedEvent.value == 2
+            && state->actors[3].rotation == 2 && guest.confirmSnapshotApplied(state->lastIncludedEvent)
+            && !guest.takePeerEvent().has_value(),
+        "reconnected fourth guest confirms missing state without applying the command effect twice");
+    expect(party.host.latestAuthoritativeEvent().value == 2 && party.host.connectedPeerIds().size() == 3,
+        "replayed command neither duplicates history nor replaces other guests");
+}
+
+void testUnpublishedAndFutureCompletionAcknowledgements()
+{
+    Party unpublishedEnding;
+    expect(unpublishedEnding.guest(PlayerId { 3 }).confirmSessionEndingApplied(9), "fixture sends never-published ending acknowledgement");
+    expect(waitUntil([&] { unpublishedEnding.poll(); },
+               [&] { return !unpublishedEnding.host.peerConnected(PlayerId { 3 }); }),
+        "unpublished ending acknowledgement closes only its source");
+    expect(unpublishedEnding.host.acknowledgedEndingPhaseRevision(PlayerId { 3 }) == 0
+            && unpublishedEnding.host.connectedPeerIds().size() == 2,
+        "unpublished ending never creates terminal application proof");
+
+    Party futureEnding;
+    WorldSnapshot ending = futureEnding.checkpoint();
+    ending.phase = SessionPhase::Ending;
+    ending.phaseRevision = 9;
+    expect(futureEnding.host.sendAuthoritativeState(ending), "host publishes exact ending revision");
+    expect(futureEnding.guest(PlayerId { 3 }).confirmSessionEndingApplied(10), "fixture sends future ending acknowledgement");
+    expect(waitUntil([&] { futureEnding.poll(); },
+               [&] { return !futureEnding.host.peerConnected(PlayerId { 3 }); }),
+        "future ending acknowledgement closes only its source");
+    expect(futureEnding.host.acknowledgedEndingPhaseRevision(PlayerId { 3 }) == 0
+        && futureEnding.host.state() == NetworkLobbyState::Ready, "future revision cannot satisfy or poison terminal aggregation");
+
+    Party futureStory;
+    WorldSnapshot movie = futureStory.checkpoint();
+    movie.story.active = true;
+    movie.story.revision = 7;
+    expect(futureStory.host.sendAuthoritativeState(movie), "host publishes active presentation revision");
+    expect(futureStory.guest(PlayerId { 3 }).confirmStoryPresentationCompleted(8), "fixture sends future presentation acknowledgement");
+    expect(waitUntil([&] { futureStory.poll(); },
+               [&] { return !futureStory.host.peerConnected(PlayerId { 3 }); }),
+        "future presentation acknowledgement closes only its source");
+    expect(!futureStory.host.takeStoryPresentationCompleted().has_value()
+            && futureStory.host.connectedPeerIds().size() == 2,
+        "future presentation never enters another player's completion queue");
+}
+
+void testDuplicateStoryAcknowledgementsDoNotStarvePeers()
+{
+    Party party;
+    WorldSnapshot movie = party.checkpoint();
+    movie.story.active = true;
+    movie.story.revision = 7;
+    expect(party.host.sendAuthoritativeState(movie), "host publishes story before duplicate ACK fixture");
+    for (int duplicate = 0; duplicate < 32; duplicate++)
+        expect(party.guest(PlayerId { 2 }).confirmStoryPresentationCompleted(7), "one guest repeats its completed presentation revision");
+    expect(party.guest(PlayerId { 3 }).confirmStoryPresentationCompleted(7)
+        && party.guest(PlayerId { 4 }).confirmStoryPresentationCompleted(7), "other guests submit honest completion acknowledgements");
+    std::vector<StoryPresentationCompletion> completions;
+    expect(waitUntil([&] {
+        party.poll();
+        while (auto completed = party.host.takeStoryPresentationCompleted()) completions.push_back(*completed);
+    }, [&] { return completions.size() == 3; }), "duplicate acknowledgements leave room for every honest peer");
+    for (std::uint32_t id = 2; id <= 4; id++)
+        expect(std::count_if(completions.begin(), completions.end(), [id](const auto& completed) {
+            return completed.playerId == PlayerId { id } && completed.revision == 7;
+        }) == 1, "each published presentation completion is delivered exactly once per player");
+    expect(waitUntil([&] { party.poll(); }, [&] {
+        return party.host.nextReceiveSequence(PlayerId { 2 }) == party.guest(PlayerId { 2 }).nextSendSequence();
+    }) && !party.host.takeStoryPresentationCompleted().has_value(),
+        "all repeated acknowledgements drain without growing completion queue");
+    expect(party.host.connectedPeerIds().size() == 3, "duplicate completion acknowledgement is harmless and bounded");
+}
+
+void testNonJournaledEndingSurvivesReconnect()
+{
+    Party party;
+    WorldSnapshot ending = party.checkpoint();
+    ending.phase = SessionPhase::Ending;
+    ending.phaseRevision = 9;
+    ending.story.active = true;
+    ending.story.revision = 7;
+    expect(party.host.sendAuthoritativeState(ending), "terminal presentation publishes without a gameplay journal event");
+    auto& guest = party.guest(PlayerId { 4 });
+    expect(guest.disconnectForReconnect(), "fourth guest disconnects before applying terminal checkpoint");
+    expect(waitUntil([&] { party.poll(); }, [&] { return !party.host.peerConnected(PlayerId { 4 }); }),
+        "terminal checkpoint retains disconnected fourth reserved slot");
+    for (std::uint32_t id = 2; id <= 3; id++) {
+        auto state = party.guest(PlayerId { id }).takeAuthoritativeState();
+        expect(state.has_value() && state->phase == SessionPhase::Ending,
+            "healthy guest receives exact terminal checkpoint");
+        expect(party.guest(PlayerId { id }).confirmSnapshotApplied(state->lastIncludedEvent)
+            && party.guest(PlayerId { id }).confirmSessionEndingApplied(state->phaseRevision),
+            "healthy guest confirms terminal application");
+    }
+    expect(waitUntil([&] { party.poll(); }, [&] {
+        return party.host.acknowledgedEndingPhaseRevision(PlayerId { 2 }) == 9
+            && party.host.acknowledgedEndingPhaseRevision(PlayerId { 3 }) == 9;
+    }), "healthy guest terminal proofs arrive independently");
+    expect(party.host.acknowledgedEndingPhaseRevision() == 0 && party.host.latestAuthoritativeEvent().value == 0,
+        "terminal aggregation waits for absent reserved guest even when journal cursor is unchanged");
+
+    reattachGuest(party, PlayerId { 4 }, EventSequence {});
+    auto request = party.host.takePeerRecoveryRequest();
+    expect(request.has_value() && party.host.sendRecovery(request->playerId, request->lastApplied, ending),
+        "terminal reconnect forces complete state despite no missing journal events");
+    std::optional<WorldSnapshot> recovered;
+    expect(waitUntil([&] {
+        party.poll();
+        if (!recovered) recovered = guest.takePeerSnapshot();
+    }, [&] { return recovered.has_value() && !guest.recoveryInProgress(); }),
+        "reconnecting guest receives terminal state instead of resuming live checkpoint");
+    expect(recovered->phase == SessionPhase::Ending && recovered->phaseRevision == 9
+        && recovered->story.active && recovered->story.revision == 7
+        && recovered->lastIncludedEvent.value == 0, "complete terminal and story metadata survive non-journaled reconnect");
+    expect(guest.confirmSnapshotApplied(recovered->lastIncludedEvent)
+        && guest.confirmSessionEndingApplied(recovered->phaseRevision)
+        && guest.confirmStoryPresentationCompleted(recovered->story.revision),
+        "recovery publication permits exact terminal and story completion confirmations");
+    std::optional<StoryPresentationCompletion> story;
+    expect(waitUntil([&] {
+        party.poll();
+        if (!story) story = party.host.takeStoryPresentationCompleted();
+    }, [&] { return party.host.acknowledgedEndingPhaseRevision() == 9 && story.has_value(); }),
+        "reconnected reserved player completes terminal aggregation and its published presentation");
+    expect(story->playerId == PlayerId { 4 } && story->revision == 7 && party.host.latestAuthoritativeEvent().value == 0,
+        "recovery never fabricates a gameplay journal event for terminal metadata");
+}
+
+void testReconnectCannotAcknowledgeUnpublishedState()
+{
+    Party party;
+    auto& guest = party.guest(PlayerId { 4 });
+    expect(guest.disconnectForReconnect(), "fourth slot disconnects before later authoritative event");
+    expect(waitUntil([&] { party.poll(); }, [&] { return !party.host.peerConnected(PlayerId { 4 }); }),
+        "host retires fourth stream before new event publication");
+    expect(party.host.sendLocalFacing(1), "host publishes new event only to still-connected guests");
+    reattachGuest(party, PlayerId { 4 }, EventSequence {});
+    auto stream = guest.takePeerStream(kHostPlayerId);
+    expect(stream.has_value(), "negative reconnect fixture obtains replacement client stream");
+    ProtocolEnvelope acknowledgement;
+    acknowledgement.kind = MessageKind::Snapshot;
+    acknowledgement.sessionId = party.session;
+    acknowledgement.sequence = stream->nextSendSequence;
+    acknowledgement.payload = { 0, 4, 4, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 1 };
+    Packet packet;
+    expect(encodeEnvelope(acknowledgement, packet) == ProtocolError::None
+            && stream->transport->send(std::move(packet)) == TransportSendResult::Sent,
+        "reconnected fourth slot claims an event it has not received");
+    expect(waitUntil([&] { party.poll(); stream->transport->poll(); },
+               [&] { return !party.host.peerConnected(PlayerId { 4 }); }),
+        "replacement stream cannot acknowledge unreceived authoritative state");
+    expect(party.host.acknowledgedEvent(PlayerId { 4 }).value == 0
+            && party.host.latestAuthoritativeEvent().value == 1
+            && party.host.connectedPeerIds().size() == 2 && party.host.state() == NetworkLobbyState::Ready,
+        "false replacement-stream ACK preserves other peers and canonical history");
+}
+
+} // namespace
+
+int main()
+{
+    try {
+        testCommandsEventsCheckpointsAndTargetedRecovery();
+        testSourceAndActorAuthentication();
+        testAcknowledgementSpoofAndCommandQueueBounds();
+        testRosterCredentials();
+        testPregameChatHandoff();
+        testTargetedCompleteSnapshotRecovery();
+        testPendingCommandReconnect();
+        testUnpublishedAndFutureCompletionAcknowledgements();
+        testDuplicateStoryAcknowledgementsDoNotStarvePeers();
+        testNonJournaledEndingSurvivesReconnect();
+        testReconnectCannotAcknowledgeUnpublishedState();
+        std::cout << "Four-player TLS gameplay lobby tests passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "Four-player TLS gameplay lobby test failed: " << error.what() << '\n';
+        return 1;
+    }
+}

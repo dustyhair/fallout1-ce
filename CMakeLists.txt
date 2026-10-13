@@ -157,6 +157,19 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     add_test(NAME agent-journal
         COMMAND fallout-agent-journal-test "${CMAKE_CURRENT_BINARY_DIR}/agent-journal-test.jsonl")
 
+    add_executable(fallout-native-save-sidecar-test tests/native_save_sidecar_test.cc)
+    target_link_libraries(fallout-native-save-sidecar-test PRIVATE fallout-multiplayer-core)
+    add_test(NAME native-save-sidecar COMMAND fallout-native-save-sidecar-test)
+
+    if(UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        add_executable(fallout-detached-object-test tests/detached_object_test.cc src/game/object.cc)
+        target_include_directories(fallout-detached-object-test PRIVATE src)
+        target_link_libraries(fallout-detached-object-test PRIVATE SDL2::SDL2)
+        target_compile_options(fallout-detached-object-test PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(fallout-detached-object-test PRIVATE -Wl,--gc-sections)
+        add_test(NAME detached-object COMMAND fallout-detached-object-test)
+    endif()
+
     if(FALLOUT_ENABLE_MULTIPLAYER)
         add_executable(fallout-multiplayer-core-test
             "tests/multiplayer_core_test.cc"
@@ -181,6 +194,11 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         add_executable(fallout-roster-network-lobby-test tests/roster_network_lobby_test.cc)
         target_link_libraries(fallout-roster-network-lobby-test PRIVATE fallout-multiplayer-core)
         add_test(NAME roster-network-lobby COMMAND fallout-roster-network-lobby-test)
+
+        add_executable(fallout-network-lobby-roster-test tests/network_lobby_roster_test.cc)
+        target_link_libraries(fallout-network-lobby-roster-test PRIVATE fallout-multiplayer-core)
+        add_test(NAME network-lobby-roster COMMAND fallout-network-lobby-roster-test)
+        set_tests_properties(network-lobby-roster PROPERTIES TIMEOUT 45)
     endif()
 endif()
 

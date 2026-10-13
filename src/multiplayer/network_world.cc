@@ -8,6 +8,8 @@
 #include <cstdio>
 #include <deque>
 #include <limits>
+#include <map>
+#include <memory>
 #include <optional>
 #include <thread>
 #include <tuple>
@@ -26,6 +28,7 @@
 #include "game/engine_execution_probe.h"
 #include "game/elevator.h"
 #include "game/game.h"
+#include "game/gmouse.h"
 #include "game/game_vars.h"
 #include "game/gdialog.h"
 #include "game/intface.h"
@@ -69,7 +72,8 @@ namespace {
 LocalSession session;
 SnapshotCaptureDiagnostic lastCaptureDiagnostic;
 SnapshotCaptureDiagnostic lastReportedCaptureDiagnostic;
-Object* peerActor = nullptr;
+std::map<std::uint32_t, Object*> remoteActors;
+PlayerId worldLocalPlayerId;
 CommandProcessor commandProcessor;
 CombatTurnController combatTurns;
 // Inventory access is charged once, as in handle_inventory. A turn change
@@ -559,7 +563,8 @@ bool exitGridDestination(const Object* exitGrid,
 }
 
 bool registerWorldObjects();
-Object* createPeerActor();
+Object* createRemoteActor();
+void eraseRemoteActors();
 
 std::uint32_t sharedObjectFlags(const Object* object)
 {
@@ -1590,10 +1595,15 @@ bool beginPickup(Object* actor, Object* target)
     return true;
 }
 
-struct PreservedPeerActor {
+struct PreservedRemoteActor {
+    PlayerId playerId;
+    EntityId actorId;
     Inventory inventory {};
     CritterObjectData critter {};
     int fid = -1;
+    std::unique_ptr<DetachedActorQueueEvents> timers;
+
+    ~PreservedRemoteActor() { obj_inven_free(&inventory); }
 };
 
 void attachInventory(Object* actor, Inventory& inventory)
@@ -1609,27 +1619,37 @@ bool loadSharedMap(int map, bool snapshotRecovery = false)
 {
     if (!session.isActive()
         || (!snapshotRecovery && session.phase() != SessionPhase::Transition)
-        || peerActor == nullptr
-        || map < 0) {
-        return false;
-    }
-
-    // Loading destroys the peer object. Map entry scripts must use the native
-    // story actor, not the departing guest retained by the command's scope.
-    // Otherwise dude_obj can return freed memory while a script grants items.
-    auto* nativePlayer = session.players().find(worldMode == NetworkLaunchMode::Host
-        ? kHostPlayerId : kGuestPlayerId);
-    if (nativePlayer == nullptr || obj_dude == nullptr) return false;
+        || remoteActors.size() + 1 != session.players().size()
+        || map < 0) return false;
+    auto* nativePlayer = session.players().find(worldLocalPlayerId);
+    if (nativePlayer == nullptr || obj_dude == nullptr
+        || networkWorldPlayerActor(worldLocalPlayerId) != obj_dude) return false;
+    // Entry scripts run under the native local actor. On the authority this is
+    // the story host; replicas cannot execute authoritative entry scripts.
     ScopedActingPlayerContext mapContext(*nativePlayer, obj_dude);
-
-    DetachedActorQueueEvents preservedTimers(peerActor);
-    PreservedPeerActor preserved;
-    preserved.inventory = peerActor->data.inventory;
-    preserved.critter = peerActor->data.critter;
-    preserved.critter.combat.whoHitMe = nullptr;
-    preserved.fid = peerActor->fid;
-    peerActor->data.inventory = {};
-
+    std::vector<std::unique_ptr<PreservedRemoteActor>> preserved;
+    for (const auto& entry : remoteActors) {
+        Object* actor = entry.second;
+        if (actor == nullptr || actor == obj_dude
+            || networkWorldPlayerActor(PlayerId { entry.first }) != actor) return false;
+    }
+    for (const auto& entry : remoteActors) {
+        Object* actor = entry.second;
+        PlayerId playerId { entry.first };
+        auto state = std::make_unique<PreservedRemoteActor>();
+        state->playerId = playerId;
+        state->actorId = session.playerActorId(playerId);
+        // Exit effects need the still-attached inventory and live actor build.
+        auto* player = session.players().find(playerId);
+        ScopedActingPlayerContext exitContext(*player, actor);
+        state->timers = std::make_unique<DetachedActorQueueEvents>(actor);
+        state->inventory = actor->data.inventory;
+        state->critter = actor->data.critter;
+        state->critter.combat.whoHitMe = nullptr;
+        state->fid = actor->fid;
+        actor->data.inventory = {};
+        preserved.push_back(std::move(state));
+    }
     session.clearWorldEntities();
     worldDoors.clear();
     worldScenery.clear();
@@ -1656,45 +1676,26 @@ bool loadSharedMap(int map, bool snapshotRecovery = false)
     worldMapOriginY = -1;
     pendingWorldMapProposal.reset();
     worldmap_authoritative_travel_cancel();
-    peerActor = nullptr;
-
-    if (map_load_idx(map) == -1) {
-        obj_inven_free(&preserved.inventory);
-        return false;
+    remoteActors.clear();
+    if (map_load_idx(map) == -1) return false;
+    for (const auto& state : preserved) {
+        Object* replacement = createRemoteActor();
+        if (replacement == nullptr) { eraseRemoteActors(); return false; }
+        remoteActors.emplace(state->playerId.value, replacement);
+        replacement->data.critter = state->critter;
+        attachInventory(replacement, state->inventory);
+        if (obj_change_fid(replacement, state->fid, nullptr) == -1
+            || (session.entities().findObject(state->actorId) == nullptr
+                && session.entities().restoreObject(state->actorId, replacement, state->playerId)
+                    != EntityRegistryError::None)
+            || session.rebindPlayerActor(state->playerId, replacement) != LocalSessionError::None) {
+            std::fprintf(stderr, "Multiplayer map replacement failed for player %u actor %u.\n",
+                state->playerId.value, state->actorId.value);
+            eraseRemoteActors();
+            return false;
+        }
+        state->timers->restore(replacement);
     }
-
-    Object* replacement = createPeerActor();
-    if (replacement == nullptr) {
-        obj_inven_free(&preserved.inventory);
-        return false;
-    }
-    replacement->data.critter = preserved.critter;
-    attachInventory(replacement, preserved.inventory);
-    if (obj_change_fid(replacement, preserved.fid, nullptr) == -1) {
-        preserved.inventory = replacement->data.inventory;
-        replacement->data.inventory = {};
-        obj_inven_free(&preserved.inventory);
-        obj_erase_object(replacement, nullptr);
-        return false;
-    }
-
-    PlayerId peerPlayerId = worldMode == NetworkLaunchMode::Host ? kGuestPlayerId : kHostPlayerId;
-    EntityId peerActorId = session.playerActorId(peerPlayerId);
-    // Native map teardown really destroyed the old peer body. Its registry
-    // entry is now absent, just like its pointer. Restore the known player
-    // identity for this map replacement before using the normal rebind path.
-    // Respawn would require a distinct body identity and a separate policy.
-    if ((session.entities().findObject(peerActorId) == nullptr
-            && session.entities().restoreObject(peerActorId, replacement, peerPlayerId)
-                != EntityRegistryError::None)
-        || session.rebindPlayerActor(peerPlayerId, replacement) != LocalSessionError::None) {
-        std::fprintf(stderr, "Multiplayer map replacement could not restore player %u actor %u.\n",
-            peerPlayerId.value, peerActorId.value);
-        obj_erase_object(replacement, nullptr);
-        return false;
-    }
-    peerActor = replacement;
-    preservedTimers.restore(replacement);
     return true;
 }
 
@@ -4022,7 +4023,10 @@ bool registerWorldObjects()
     std::unordered_set<Object*> seenObjects;
     for (Object* object = obj_find_first(); object != nullptr; object = obj_find_next()) {
         if (!seenObjects.insert(object).second) continue;
-        if (object == obj_dude || object == peerActor) {
+        // Cursor and light helpers may borrow item/critter art, but have no
+        // prototype and never belong to the authoritative world registry.
+        if (object->pid == -1) continue;
+        if (isPlayerActor(object)) {
             continue;
         }
         int objectType = FID_TYPE(object->fid);
@@ -4076,16 +4080,12 @@ bool registerWorldObjects()
         return true;
     };
 
-    Object* host = session.entities().findObject(session.playerActorId(kHostPlayerId));
-    Object* guest = session.entities().findObject(session.playerActorId(kGuestPlayerId));
-    if (host == nullptr || guest == nullptr) {
-        return false;
-    }
+    auto roster = playerActorRoster();
+    if (!roster.has_value()) return false;
 
-    // Exit grids are absent from saved snapshots. Give the sorted map exits
-    // fixed IDs after the two players instead of depending on the allocator's
-    // history, which differs when a guest loads a host's saved map.
-    std::uint32_t exitId = 3;
+    // Reserve canonical actor IDs before assigning stable sorted map exit IDs.
+    // Map-enter scripts may vary inventory allocation on host and replicas.
+    std::uint32_t exitId = static_cast<std::uint32_t>(roster->size()) + 1;
     for (Object* exitGrid : exitGrids) {
         EntityId entityId { exitId++ };
         if (session.entities().findObject(entityId) != exitGrid
@@ -4120,9 +4120,8 @@ bool registerWorldObjects()
     // Register fixed map entities before inventories. Map-enter scripts run
     // only on the host and can create/remove items, but must not shift the IDs
     // of matching exits, doors, scenery, and installed critters on replicas.
-    if (!registerInventory(registerInventory, host)
-        || !registerInventory(registerInventory, guest)) {
-        return false;
+    for (const PlayerActorSlot& slot : *roster) {
+        if (!registerInventory(registerInventory, slot.actor)) return false;
     }
     for (Object* item : items) {
         EntityRegistrationResult registration = session.registerWorldObject(item);
@@ -4148,19 +4147,20 @@ bool registerWorldObjects()
     return true;
 }
 
-void erasePeerActor()
+void eraseRemoteActors()
 {
-    if (peerActor == nullptr) {
-        return;
+    auto actors = std::move(remoteActors);
+    remoteActors.clear();
+    for (const auto& entry : actors) {
+        Object* actor = entry.second;
+        if (actor == nullptr || actor == obj_dude) continue;
+        register_clear(actor);
+        actor->flags &= ~OBJECT_NO_REMOVE;
+        obj_erase_object(actor, nullptr);
     }
-
-    register_clear(peerActor);
-    peerActor->flags &= ~OBJECT_NO_REMOVE;
-    obj_erase_object(peerActor, nullptr);
-    peerActor = nullptr;
 }
 
-Object* createPeerActor()
+Object* createRemoteActor()
 {
     if (obj_dude == nullptr || obj_dude->tile == -1) {
         return nullptr;
@@ -4211,97 +4211,97 @@ bool networkWorldEnter(NetworkLaunchMode mode,
     const CharacterCreationSheet& localSheet,
     const CharacterCreationSheet& peerSheet, bool seedStartingKit)
 {
-    networkWorldLeave();
-    PlayerId expectedLocalPlayer = mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    PlayerId expectedPeerPlayer = mode == NetworkLaunchMode::Host ? kGuestPlayerId : kHostPlayerId;
+    std::vector<CharacterCreationSheet> sheets { localSheet, peerSheet };
+    std::sort(sheets.begin(), sheets.end(), [](const auto& lhs, const auto& rhs) {
+        return lhs.playerId.value < rhs.playerId.value;
+    });
+    return networkWorldEnter(mode, localSheet.playerId, sheets, seedStartingKit);
+}
+
+bool networkWorldEnter(NetworkLaunchMode mode, PlayerId localPlayerId,
+    const std::vector<CharacterCreationSheet>& sheets, bool seedStartingKit)
+{
     if ((mode != NetworkLaunchMode::Host && mode != NetworkLaunchMode::Join)
-        || localSheet.playerId != expectedLocalPlayer
-        || peerSheet.playerId != expectedPeerPlayer) {
-        return false;
+        || sheets.size() < 2 || sheets.size() > kMaximumSessionPlayers
+        || !isSessionPlayerId(localPlayerId)
+        || localPlayerId.value > sheets.size()
+        || (mode == NetworkLaunchMode::Host && localPlayerId != kHostPlayerId)
+        || (mode == NetworkLaunchMode::Join && localPlayerId == kHostPlayerId)) return false;
+    for (std::size_t index = 0; index < sheets.size(); ++index) {
+        if (sheets[index].playerId.value != index + 1
+            || validateCharacterSheet(sheets[index]) != CharacterLobbyError::None) return false;
     }
+    networkWorldLeave();
     worldMode = mode;
-
-    peerActor = createPeerActor();
-    if (peerActor == nullptr) {
+    worldLocalPlayerId = localPlayerId;
+    if (obj_dude == nullptr || !hexGridTileIsValid(obj_dude->tile)) {
+        networkWorldLeave();
         return false;
     }
-    if (mode == NetworkLaunchMode::Host && seedStartingKit) {
-        auto copyStartingInventory = [&](auto&& self, Object* source, Object* destination) -> bool {
-            for (int index = 0; index < source->data.inventory.length; ++index) {
-                const InventoryItem& entry = source->data.inventory.items[index];
-                ItemDescriptor descriptor;
-                if (!describeItem(entry.item, descriptor)) return false;
-                Object* copy = createItem(descriptor);
-                if (copy == nullptr) return false;
-                if (obj_disconnect(copy, nullptr) == -1
-                    || item_add_force(destination, copy, entry.quantity) != 0) {
-                    obj_erase_object(copy, nullptr);
-                    return false;
-                }
-                if (!self(self, entry.item, copy)) return false;
+    const int hostTile = obj_dude->tile;
+    auto fail = []() {
+        networkWorldLeave();
+        return false;
+    };
+    auto copyStartingInventory = [&](auto&& self, Object* source, Object* destination) -> bool {
+        for (int index = 0; index < source->data.inventory.length; ++index) {
+            const InventoryItem& entry = source->data.inventory.items[index];
+            ItemDescriptor descriptor;
+            if (!describeItem(entry.item, descriptor)) return false;
+            Object* copy = createItem(descriptor);
+            if (copy == nullptr) return false;
+            if (obj_disconnect(copy, nullptr) == -1
+                || item_add_force(destination, copy, entry.quantity) != 0) {
+                obj_erase_object(copy, nullptr);
+                return false;
             }
-            return true;
-        };
-        if (!copyStartingInventory(copyStartingInventory, obj_dude, peerActor)) {
-            erasePeerActor();
-            return false;
+            if (!self(self, entry.item, copy)) return false;
         }
+        return true;
+    };
+    std::vector<std::pair<PlayerId, Object*>> actors;
+    for (const auto& sheet : sheets) {
+        Object* actor = obj_dude;
+        if (sheet.playerId != localPlayerId) {
+            actor = createRemoteActor();
+            if (actor == nullptr) return fail();
+            remoteActors.emplace(sheet.playerId.value, actor);
+            if (mode == NetworkLaunchMode::Host && seedStartingKit
+                && !copyStartingInventory(copyStartingInventory, obj_dude, actor)) return fail();
+        }
+        actors.emplace_back(sheet.playerId, actor);
     }
-
-    int hostTile = obj_dude->tile;
-    int guestTile = peerActor->tile;
-    Object* hostActor = mode == NetworkLaunchMode::Host ? obj_dude : peerActor;
-    Object* guestActor = mode == NetworkLaunchMode::Host ? peerActor : obj_dude;
-    if (mode == NetworkLaunchMode::Join
-        && (obj_move_to_tile(obj_dude, guestTile, obj_dude->elevation, nullptr) == -1
-            || obj_move_to_tile(peerActor, hostTile, peerActor->elevation, nullptr) == -1)) {
-        erasePeerActor();
-        return false;
+    // Every process begins with the story host at the installed map entrance.
+    // Move bodies to their seats without changing the native obj_dude identity.
+    if (mode == NetworkLaunchMode::Join) {
+        Object* hostActor = actors.front().second;
+        const int localTile = hostActor->tile;
+        if (obj_move_to_tile(obj_dude, localTile, obj_dude->elevation, nullptr) == -1
+            || obj_move_to_tile(hostActor, hostTile, hostActor->elevation, nullptr) == -1) return fail();
     }
-
-    const CharacterCreationSheet& hostSheet = localSheet.playerId == kHostPlayerId ? localSheet : peerSheet;
-    const CharacterCreationSheet& guestSheet = localSheet.playerId == kGuestPlayerId ? localSheet : peerSheet;
-    if (hostSheet.playerId != kHostPlayerId
-        || guestSheet.playerId != kGuestPlayerId
-        || session.start(hostActor, guestActor) != LocalSessionError::None
-        || session.submitCharacterSheet(hostSheet) != CharacterLobbyError::None
-        || session.submitCharacterSheet(guestSheet) != CharacterLobbyError::None) {
-        session.stop();
-        erasePeerActor();
-        return false;
+    if (session.start(actors) != LocalSessionError::None) return fail();
+    for (const auto& sheet : sheets) {
+        if (session.submitCharacterSheet(sheet) != CharacterLobbyError::None) return fail();
+        auto* player = session.players().find(sheet.playerId);
+        if (player == nullptr) return fail();
+        player->ownership = sheet.playerId == localPlayerId
+            ? PlayerOwnership::LocalControl : PlayerOwnership::RemoteControl;
+        player->connection = ConnectionState::Connected;
     }
-
-    PlayerId localPlayerId = mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    PlayerId peerPlayerId = mode == NetworkLaunchMode::Host ? kGuestPlayerId : kHostPlayerId;
-    PlayerCharacterState* localPlayer = session.players().find(localPlayerId);
-    PlayerCharacterState* remotePlayer = session.players().find(peerPlayerId);
-    if (localPlayer == nullptr
-        || remotePlayer == nullptr
-        || bindLocalPlayer(session, localPlayerId) != LocalPlayerError::None
+    if (bindLocalPlayer(session, localPlayerId) != LocalPlayerError::None
         || session.transitionTo(SessionPhase::Loading) != LocalSessionError::None
-        || session.transitionTo(SessionPhase::Exploration) != LocalSessionError::None) {
-        session.stop();
-        erasePeerActor();
-        return false;
+        || session.transitionTo(SessionPhase::Exploration) != LocalSessionError::None
+        || !registerWorldObjects()
+        || lootDistribution.begin(session.players().playerIds()) != LootDistributionError::None) return fail();
+    for (const auto& sheet : sheets) {
+        // A loaded host's HP and poison are native save state. Its saved build
+        // is restored next, so the temporary lobby sheet must not heal it.
+        if (sheet.playerId == kHostPlayerId && mode == NetworkLaunchMode::Host && !seedStartingKit) continue;
+        if (!refreshPlayer(sheet.playerId)) return fail();
     }
-
-    localPlayer->ownership = PlayerOwnership::LocalControl;
-    localPlayer->connection = ConnectionState::Connected;
-    remotePlayer->ownership = PlayerOwnership::RemoteControl;
-    remotePlayer->connection = ConnectionState::Connected;
-    if (!registerWorldObjects()
-        || lootDistribution.begin(session.players().playerIds())
-            != LootDistributionError::None
-        // A loaded host already has native HP, poison and combat state. Its
-        // saved build is applied by RestoreMultiplayerSave below; refreshing
-        // against the temporary lobby sheet would heal or clip those values.
-        || ((seedStartingKit || mode != NetworkLaunchMode::Host) && !refreshPlayer(kHostPlayerId))
-        || !refreshPlayer(kGuestPlayerId)) {
-        session.stop();
-        erasePeerActor();
-        return false;
-    }
-
+    std::vector<PlayerTransitionPlacement> placements;
+    if (!capturePlayerPlacementRoster(placements)
+        || !validatePlayerPlacementRoster(placements)) return fail();
     intface_redraw();
     commandProcessor.reset();
     WorldMapState initialMap;
@@ -4313,120 +4313,221 @@ bool networkWorldEnter(NetworkLaunchMode mode,
 bool networkWorldRestoreMultiplayerSave(const MultiplayerSaveSidecar& sidecar,
     Object* savedGuestActor)
 {
-    Object* guest = networkWorldPlayerActor(kGuestPlayerId);
-    if (worldMode != NetworkLaunchMode::Host
-        || guest == nullptr
-        || savedGuestActor == nullptr
-        || PID_TYPE(savedGuestActor->pid) != OBJ_TYPE_CRITTER
-        || savedGuestActor->pid != guest->pid
-        || !hexGridTileIsValid(savedGuestActor->tile)
-        || !elevationIsValid(savedGuestActor->elevation)
-        || savedGuestActor->rotation < 0
-        || savedGuestActor->rotation >= ROTATION_COUNT) {
-        std::fprintf(stderr,
-            "Multiplayer recovery actor preflight failed: mode=%d guest=%d saved=%d saved_type=%d pid=%d/%d tile=%d elevation=%d rotation=%d.\n",
-            static_cast<int>(worldMode), guest != nullptr ? 1 : 0,
-            savedGuestActor != nullptr ? 1 : 0,
-            savedGuestActor != nullptr ? PID_TYPE(savedGuestActor->pid) : -1,
-            savedGuestActor != nullptr ? savedGuestActor->pid : -1,
-            guest != nullptr ? guest->pid : -1,
-            savedGuestActor != nullptr ? savedGuestActor->tile : -1,
-            savedGuestActor != nullptr ? savedGuestActor->elevation : -1,
-            savedGuestActor != nullptr ? savedGuestActor->rotation : -1);
-        return false;
-    }
-    MultiplayerSaveError saveError = validateMultiplayerSave(sidecar);
-    LocalSessionError playerError = saveError == MultiplayerSaveError::None
-        ? session.restorePlayerCharacters(sidecar)
-        : LocalSessionError::InvalidSaveState;
-    LootDistributionError lootError = playerError == LocalSessionError::None
-        ? lootDistribution.restore(sidecar.lootDistribution)
-        : LootDistributionError::InvalidState;
-    if (saveError != MultiplayerSaveError::None
-        || playerError != LocalSessionError::None
-        || lootError != LootDistributionError::None) {
-        std::fprintf(stderr,
-            "Multiplayer recovery metadata preflight failed: save=%d players=%d loot=%d.\n",
-            static_cast<int>(saveError), static_cast<int>(playerError),
-            static_cast<int>(lootError));
-        return false;
-    }
+    return networkWorldRestoreMultiplayerSave(sidecar,
+        std::vector<std::pair<PlayerId, Object*>> { { kGuestPlayerId, savedGuestActor } });
+}
 
-    register_clear(guest);
-    obj_inven_free(&guest->data.inventory);
-    guest->data.critter = savedGuestActor->data.critter;
-    guest->data.critter.combat.whoHitMe = nullptr;
-    attachInventory(guest, savedGuestActor->data.inventory);
-    savedGuestActor->data.inventory = {};
-    queue_bind_loaded_owner(savedGuestActor->id, guest);
-
-    int savedFid = savedGuestActor->fid;
-    int savedTile = savedGuestActor->tile;
-    int savedElevation = savedGuestActor->elevation;
-    int savedRotation = savedGuestActor->rotation;
-    if (obj_change_fid(guest, savedFid, nullptr) == -1
-        || obj_attempt_placement(guest, savedTile, savedElevation, 2) == -1) {
-        std::fprintf(stderr,
-            "Multiplayer recovery guest placement failed: fid=%d tile=%d elevation=%d.\n",
-            savedFid, savedTile, savedElevation);
+bool networkWorldRestoreMultiplayerSave(const MultiplayerSaveSidecar& sidecar,
+    const std::vector<std::pair<PlayerId, Object*>>& savedRemoteActors)
+{
+    auto reject = [](const char* gate) {
+        std::fprintf(stderr, "Multiplayer saved roster restore failed: gate=%s.\n", gate);
         return false;
+    };
+    if (worldMode != NetworkLaunchMode::Host || worldLocalPlayerId != kHostPlayerId
+        || !session.isActive() || savedRemoteActors.size() != remoteActors.size()
+        || validateMultiplayerSave(sidecar) != MultiplayerSaveError::None
+        || sidecar.players.size() != session.players().size()) return reject("session_roster");
+    std::unordered_set<Object*> stagedPointers;
+    std::unordered_set<int> stagedNativeIds;
+    std::unordered_set<int> stagedScriptIds;
+    auto validateInventory = [&](auto&& self, Object* object) -> bool {
+        if (object == nullptr || !stagedPointers.insert(object).second
+            || !stagedNativeIds.insert(object->id).second
+            || object->data.inventory.length < 0
+            || (object->data.inventory.length > 0 && object->data.inventory.items == nullptr)) return false;
+        if (object->sid != -1) {
+            Script* script = nullptr;
+            if (!stagedScriptIds.insert(object->sid).second || scr_ptr(object->sid, &script) != 0
+                || script == nullptr) return false;
+        }
+        for (int index = 0; index < object->data.inventory.length; ++index) {
+            const auto& item = object->data.inventory.items[index];
+            if (item.quantity <= 0 || !self(self, item.item)) return false;
+        }
+        return true;
+    };
+    auto roster = playerActorRoster();
+    if (!roster.has_value()) return reject("actor_roster");
+    std::vector<PlayerTransitionPlacement> placements;
+    std::size_t remoteIndex = 0;
+    for (std::size_t index = 0; index < roster->size(); ++index) {
+        const auto& slot = (*roster)[index];
+        if (sidecar.players[index].playerId != slot.playerId
+            || sidecar.players[index].actorId != slot.actorId) return reject("actor_binding");
+        Object* source = slot.actor;
+        if (slot.playerId != worldLocalPlayerId) {
+            const auto& saved = savedRemoteActors[remoteIndex++];
+            source = saved.second;
+            if (saved.first != slot.playerId || source == nullptr || source == obj_dude
+                || source == slot.actor || source->owner != nullptr || source->sid != -1
+                || PID_TYPE(source->pid) != OBJ_TYPE_CRITTER || source->pid != slot.actor->pid
+                || FID_TYPE(source->fid) != OBJ_TYPE_CRITTER
+                || !validateInventory(validateInventory, source)) return reject("staged_tree");
+        }
+        placements.push_back({ slot.playerId, slot.actorId, source->tile, source->elevation, source->rotation });
     }
-    dude_stand(guest, savedRotation, -1);
-
+    std::unordered_set<Object*> visitedLiveObjects;
+    std::unordered_set<int> liveNativeIds;
+    std::vector<Object*> liveRoots;
+    std::vector<Object*> transientConflicts;
+    for (Object* object = obj_find_first(); object != nullptr; object = obj_find_next()) liveRoots.push_back(object);
+    auto nativeIdConflicts = [&](auto&& self, Object* object, bool remote) -> bool {
+        if (object == nullptr || !visitedLiveObjects.insert(object).second) return false;
+        liveNativeIds.insert(object->id);
+        if (!remote && stagedNativeIds.count(object->id) != 0) {
+            Script* mapScript = nullptr;
+            const bool mapScriptHelper = object->sid != -1 && object->sid == map_script_id
+                && SID_TYPE(object->sid) == SCRIPT_TYPE_SYSTEM
+                && object->fid == art_id(OBJ_TYPE_MISC, 12, 0, 0, 0)
+                && scr_ptr(object->sid, &mapScript) == 0 && mapScript != nullptr
+                && mapScript->owner == object && mapScript->scr_oid == object->id
+                && stagedScriptIds.count(object->sid) == 0;
+            bool transient = object->pid == -1 && (object->flags & OBJECT_NO_SAVE) != 0
+                && (object->sid == -1 || mapScriptHelper) && object->owner == nullptr
+                && object->data.inventory.length == 0 && object->data.inventory.capacity == 0
+                && object->data.inventory.items == nullptr
+                && !session.entities().findEntity(object).has_value();
+            for (int type = 0; transient && type < EVENT_TYPE_COUNT; ++type) {
+                transient = !queue_find(object, type);
+            }
+            if (!transient) {
+                unsigned queued = 0;
+                for (int type = 0; type < EVENT_TYPE_COUNT; ++type) {
+                    if (queue_find(object, type)) queued |= 1U << type;
+                }
+                std::fprintf(stderr, "Multiplayer saved native identity collision: id=%d pid=%d owner_id=%d flags=%x sid=%d inventory=%d/%d/%p registered=%d queued=%x mouse=%d flat=%d.\n",
+                    object->id, object->pid, object->owner != nullptr ? object->owner->id : -1,
+                    object->flags, object->sid, object->data.inventory.length, object->data.inventory.capacity,
+                    static_cast<void*>(object->data.inventory.items), session.entities().findEntity(object).has_value() ? 1 : 0,
+                    queued, object == obj_mouse ? 1 : 0, object == obj_mouse_flat ? 1 : 0);
+                return true;
+            }
+            transientConflicts.push_back(object);
+        }
+        for (int index = 0; index < object->data.inventory.length; ++index) {
+            if (self(self, object->data.inventory.items[index].item, remote)) return true;
+        }
+        return false;
+    };
+    // Placeholder remote bodies are replaced. Anonymous unsaved UI objects
+    // can consume saved inventory IDs; move only those proven transients.
+    for (Object* object : liveRoots) {
+        bool remote = false;
+        for (const auto& entry : remoteActors) {
+            if (object == entry.second) remote = true;
+        }
+        if (nativeIdConflicts(nativeIdConflicts, object, remote)) return reject("live_native_identity");
+    }
+    for (Object* staged : stagedPointers) {
+        if (staged->sid == -1) continue;
+        Script* script = nullptr;
+        if (scr_ptr(staged->sid, &script) != 0 || script == nullptr
+            || (script->owner != nullptr && script->owner != staged)) return reject("script_owner");
+    }
+    for (const auto& slot : *roster) {
+        Object* source = slot.actor;
+        for (const auto& saved : savedRemoteActors) {
+            if (saved.first == slot.playerId) source = saved.second;
+        }
+        std::size_t loadedCount = 0;
+        auto count = [&](auto&& self, Object* owner) -> void {
+            loadedCount += static_cast<std::size_t>(owner->data.inventory.length);
+            for (int index = 0; index < owner->data.inventory.length; ++index) self(self, owner->data.inventory.items[index].item);
+        };
+        count(count, source);
+        std::size_t savedCount = 0;
+        bool actorPresent = false;
+        for (const auto& owned : sidecar.ownership) {
+            if (owned.ownerId != slot.playerId) continue;
+            if (owned.entityId == slot.actorId) actorPresent = true;
+            else ++savedCount;
+        }
+        if (!actorPresent || (sidecar.version >= 3 && savedCount != loadedCount)) {
+            std::fprintf(stderr, "Multiplayer saved inventory preflight mismatch: player=%u actor=%d saved=%zu native=%zu.\n",
+                slot.playerId.value, actorPresent ? 1 : 0, savedCount, loadedCount);
+            return reject("inventory_metadata");
+        }
+    }
+    LootDistributionController stagedLoot;
+    if (!validatePlayerPlacementRoster(placements)
+        || stagedLoot.restore(sidecar.lootDistribution) != LootDistributionError::None) return reject("character_metadata");
+    std::vector<std::pair<Object*, int>> transientReplacements;
+    for (Object* object : transientConflicts) {
+        int replacement = -1;
+        const std::size_t maximumAttempts = stagedNativeIds.size() + liveNativeIds.size() + 1;
+        for (std::size_t attempt = 0; attempt < maximumAttempts; ++attempt) {
+            const int candidate = new_obj_id();
+            if (candidate > 0 && stagedNativeIds.count(candidate) == 0
+                && liveNativeIds.insert(candidate).second) { replacement = candidate; break; }
+        }
+        if (replacement == -1) return reject("transient_identity_allocation");
+        transientReplacements.emplace_back(object, replacement);
+    }
+    if (session.restorePlayerCharacters(sidecar) != LocalSessionError::None) return reject("character_metadata");
+    for (const auto& replacement : transientReplacements) {
+        std::fprintf(stderr, "Multiplayer saved transient identity reassigned: old=%d new=%d.\n",
+            replacement.first->id, replacement.second);
+        replacement.first->id = replacement.second;
+        if (replacement.first->sid != -1) {
+            Script* script = nullptr;
+            if (scr_ptr(replacement.first->sid, &script) == 0 && script != nullptr
+                && script->owner == replacement.first) script->scr_oid = replacement.second;
+        }
+    }
+    auto bindInventoryScripts = [&](auto&& self, Object* object) -> void {
+        if (object->sid != -1) {
+            Script* script = nullptr;
+            if (scr_ptr(object->sid, &script) == 0) script->owner = object;
+        }
+        for (int index = 0; index < object->data.inventory.length; ++index) {
+            self(self, object->data.inventory.items[index].item);
+        }
+    };
+    for (const auto& saved : savedRemoteActors) {
+        Object* actor = networkWorldPlayerActor(saved.first);
+        Object* source = saved.second;
+        register_clear(actor);
+        obj_inven_free(&actor->data.inventory);
+        actor->data.critter = source->data.critter;
+        actor->data.critter.combat.whoHitMe = nullptr;
+        // The temporary body's allocator ID can overlap a saved inventory ID.
+        // Adopt the preflighted saved root ID before binding native timers.
+        actor->id = source->id;
+        attachInventory(actor, source->data.inventory);
+        bindInventoryScripts(bindInventoryScripts, actor);
+        queue_bind_loaded_owner(source->id, actor);
+        if (obj_change_fid(actor, source->fid, nullptr) == -1) return reject("actor_art");
+    }
+    if (!applyPlayerPlacementRoster(placements)) return reject("actor_placement");
     session.clearWorldEntities();
-    if (!registerWorldObjects()) {
-        std::fprintf(stderr,
-            "Multiplayer recovery world registration failed.\n");
-        return false;
-    }
-    Object* host = networkWorldPlayerActor(kHostPlayerId);
-
-    // Native map loading can legitimately renumber inventory objects when
-    // map scripts create or remove other entities. The save-sidecar ownership
-    // contract is therefore restored by player and inventory topology; the
-    // new session's canonical IDs are published in its first snapshot.
-    for (const auto& participant : std::array<std::pair<PlayerId, Object*>, 2> {
-             std::make_pair(kHostPlayerId, host),
-             std::make_pair(kGuestPlayerId, guest) }) {
+    if (!registerWorldObjects()) return reject("world_registration");
+    // Native map loading can renumber items. Restore ownership by complete
+    // player inventory topology, then publish the new IDs in the first state.
+    for (const PlayerActorSlot& slot : *roster) {
         bool actorOwnershipPresent = false;
         std::size_t savedItemCount = 0;
         for (const SavedEntityOwnership& ownership : sidecar.ownership) {
-            if (ownership.ownerId != participant.first) continue;
-            if (ownership.entityId == session.playerActorId(participant.first)) {
-                actorOwnershipPresent = true;
-            } else {
-                savedItemCount++;
-            }
+            if (ownership.ownerId != slot.playerId) continue;
+            if (ownership.entityId == slot.actorId) actorOwnershipPresent = true;
+            else savedItemCount++;
         }
         std::size_t loadedItemCount = 0;
         for (const auto& entry : worldItems) {
-            if (topEnvironmentOrSelf(entry.second) == participant.second) {
-                loadedItemCount++;
-            }
+            if (topEnvironmentOrSelf(entry.second) == slot.actor) loadedItemCount++;
         }
-        Object* actor = session.entities().findObject(
-            session.playerActorId(participant.first));
         if (!actorOwnershipPresent
-            || actor != participant.second
-            || savedItemCount != loadedItemCount) {
+            || (sidecar.version >= 3 && savedItemCount != loadedItemCount)) {
             std::fprintf(stderr,
-                "Multiplayer recovery ownership topology mismatch: owner=%u actor=%d saved_items=%zu loaded_items=%zu.\n",
-                participant.first.value,
-                actorOwnershipPresent && actor == participant.second ? 1 : 0,
-                savedItemCount, loadedItemCount);
+                "Multiplayer recovery ownership mismatch: player=%u saved_items=%zu loaded_items=%zu.\n",
+                slot.playerId.value, savedItemCount, loadedItemCount);
             return false;
         }
+        if (!refreshPlayer(slot.playerId, false)) return reject("character_refresh");
     }
-    sharedActivity.assign(sidecar.sharedActivity.begin(),
-        sidecar.sharedActivity.end());
-    nextSharedActivityId = sharedActivity.empty()
-        ? 1 : sharedActivity.back().id + 1;
-    if (!refreshPlayer(kHostPlayerId, false)
-        || !refreshPlayer(kGuestPlayerId, false)) {
-        std::fprintf(stderr,
-            "Multiplayer recovery player refresh failed.\n");
-        return false;
-    }
+    lootDistribution = std::move(stagedLoot);
+    sharedActivity.assign(sidecar.sharedActivity.begin(), sidecar.sharedActivity.end());
+    nextSharedActivityId = sharedActivity.empty() ? 1 : sharedActivity.back().id + 1;
     intface_redraw();
     return true;
 }
@@ -4714,8 +4815,9 @@ bool networkWorldApplyPeerSharedModal(const SharedModalStateChangedEvent& modal)
             }
             if (activeSharedModal.has_value()
                 && activeSharedModal->kind == SharedModalKind::WorldMap
-                && activeSharedModal->actorId == session.playerActorId(kGuestPlayerId)
-                && approvedWorldMapProposerActorId == session.playerActorId(kGuestPlayerId)
+                && activeSharedModal->actorId == approvedWorldMapProposerActorId
+                && session.players().findByActor(approvedWorldMapProposerActorId) != nullptr
+                && approvedWorldMapProposerActorId != session.playerActorId(kHostPlayerId)
                 && modal.actorId == session.playerActorId(kHostPlayerId)
                 && session.phase() == SessionPhase::Transition
                 && session.phaseRevision() == modal.phaseRevision) {
@@ -5153,6 +5255,16 @@ int networkWorldPendingRestMinutes()
     return pendingRestProposal->minutes;
 }
 
+std::vector<PlayerId> networkWorldRestReadyPlayers()
+{
+    std::vector<PlayerId> ready;
+    if (networkWorldPendingRestMinutes() == 0) return ready;
+    for (PlayerId playerId : session.players().playerIds()) {
+        if (pendingRestProposal->readyPlayers.count(playerId) != 0) ready.push_back(playerId);
+    }
+    return ready;
+}
+
 std::string networkWorldPendingRestProposerName()
 {
     if (networkWorldPendingRestMinutes() == 0) {
@@ -5164,9 +5276,7 @@ std::string networkWorldPendingRestProposerName()
 
 bool networkWorldLocalRestProposal()
 {
-    PlayerId localPlayerId = worldMode == NetworkLaunchMode::Host
-        ? kHostPlayerId
-        : kGuestPlayerId;
+    PlayerId localPlayerId = worldLocalPlayerId;
     return networkWorldPendingRestMinutes() != 0
         && pendingRestProposal->proposer == localPlayerId;
 }
@@ -10278,6 +10388,10 @@ void networkWorldHandleObjectDestroyed(Object* object)
     if (!session.isActive() || object == nullptr) {
         return;
     }
+    for (auto it = remoteActors.begin(); it != remoteActors.end();) {
+        if (it->second == object) it = remoteActors.erase(it);
+        else ++it;
+    }
     for (auto it = theftAccess.begin(); it != theftAccess.end();) {
         if (it->first == object || it->second.target == object) {
             activeLootTargets.erase(it->first);
@@ -10365,7 +10479,9 @@ void networkWorldHandleItemSplit(Object* original, Object* remainder)
 
 bool networkWorldDescribeItem(const Object* item, ItemDescriptor& descriptor)
 {
-    return session.isActive() && describeItem(item, descriptor);
+    // Detached save inventories are inspected before a native session starts.
+    // Descriptors only read validated object fields and carry no session IDs.
+    return describeItem(item, descriptor);
 }
 
 std::optional<EntityId> networkWorldEnsureItemRegistered(Object* item)
@@ -10646,9 +10762,7 @@ bool networkWorldBeginLocalPickup(Object* target)
         return false;
     }
 
-    PlayerId localPlayerId = session.entities().findObject(session.playerActorId(kHostPlayerId)) == obj_dude
-        ? kHostPlayerId
-        : kGuestPlayerId;
+    PlayerId localPlayerId = worldLocalPlayerId;
     PlayerCharacterState* player = session.players().find(localPlayerId);
     if (player == nullptr) {
         return false;
@@ -11006,33 +11120,33 @@ std::vector<EntityId> networkWorldDialogueSmokeTargets()
 
 bool networkWorldMovePartyNearDialogueTarget(EntityId targetId)
 {
-    if (worldMode != NetworkLaunchMode::Host
-        || session.phase() != SessionPhase::Exploration) return false;
+    if (worldMode != NetworkLaunchMode::Host || session.phase() != SessionPhase::Exploration) return false;
     Object* target = session.entities().findObject(targetId);
-    Object* host = networkWorldPlayerActor(kHostPlayerId);
-    Object* guest = networkWorldPlayerActor(kGuestPlayerId);
-    if (target == nullptr || host == nullptr || guest == nullptr) return false;
+    auto roster = playerActorRoster();
+    std::vector<PlayerTransitionPlacement> previous;
+    if (target == nullptr || !roster.has_value() || !capturePlayerPlacementRoster(previous)) return false;
     std::vector<int> tiles;
     for (int distance = 1; distance <= 2; distance++) {
         for (int rotation = 0; rotation < ROTATION_COUNT; rotation++) {
             int tile = tile_num_in_direction(target->tile, rotation, distance);
-            if (hexGridTileIsValid(tile)
-                && obj_blocking_at(target, tile, target->elevation) == nullptr) {
-                tiles.push_back(tile);
-            }
+            if (hexGridTileIsValid(tile)) tiles.push_back(tile);
         }
     }
-    for (int first : tiles) {
-        if (obj_move_to_tile(host, first, target->elevation, nullptr) == -1) continue;
-        for (int second : tiles) {
-            if (second != first
-                && obj_blocking_at(guest, second, target->elevation) == nullptr
-                && obj_move_to_tile(guest, second, target->elevation, nullptr) == 0) {
-                return true;
+    for (const auto& slot : *roster) {
+        bool placed = false;
+        for (int tile : tiles) {
+            if (obj_blocking_at(slot.actor, tile, target->elevation) == nullptr
+                && obj_move_to_tile(slot.actor, tile, target->elevation, nullptr) == 0) {
+                placed = true;
+                break;
             }
         }
+        if (!placed) {
+            applyPlayerPlacementRoster(previous);
+            return false;
+        }
     }
-    return false;
+    return true;
 }
 
 // Run after the native dialogue and its acting-player scopes have unwound.
@@ -11163,8 +11277,9 @@ void networkWorldHostTakeOverWorldMapTravel()
         || session.phase() != SessionPhase::Transition
         || !activeSharedModal.has_value()
         || activeSharedModal->kind != SharedModalKind::WorldMap
-        || approvedWorldMapProposerActorId != session.playerActorId(kGuestPlayerId)
-        || activeSharedModal->actorId != session.playerActorId(kGuestPlayerId)) {
+        || approvedWorldMapProposerActorId == session.playerActorId(kHostPlayerId)
+        || session.players().findByActor(approvedWorldMapProposerActorId) == nullptr
+        || activeSharedModal->actorId != approvedWorldMapProposerActorId) {
         return;
     }
     activeSharedModal->actorId = session.playerActorId(kHostPlayerId);
@@ -11299,7 +11414,7 @@ bool networkWorldLocalWorldMapController()
         && activeSharedModal.has_value()
         && activeSharedModal->kind == SharedModalKind::WorldMap
         && activeSharedModal->actorId == session.playerActorId(
-            worldMode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId);
+            worldLocalPlayerId);
 }
 
 Object* networkWorldWorldMapControllerActor()
@@ -11483,12 +11598,19 @@ const SnapshotCaptureDiagnostic& networkWorldLastSnapshotCaptureDiagnostic()
 
 bool networkWorldRunStoppedRestSmoke()
 {
-    Object* host = networkWorldPlayerActor(kHostPlayerId);
-    Object* guest = networkWorldPlayerActor(kGuestPlayerId);
-    if (!networkRuntimeSimulationStopped() || host == nullptr || guest == nullptr) return false;
-    int time = game_time(), hostHp = critter_get_hits(host), guestHp = critter_get_hits(guest);
-    return advanceSharedRest(180, false) && game_time() == time
-        && critter_get_hits(host) == hostHp && critter_get_hits(guest) == guestHp;
+    if (!networkRuntimeSimulationStopped()) return false;
+    const int time = game_time();
+    std::vector<std::pair<PlayerId, int>> hitPoints;
+    for (PlayerId id : session.players().playerIds()) {
+        Object* actor = networkWorldPlayerActor(id);
+        if (actor == nullptr) return false;
+        hitPoints.emplace_back(id, critter_get_hits(actor));
+    }
+    if (!advanceSharedRest(180, false) || game_time() != time) return false;
+    for (const auto& saved : hitPoints) {
+        if (critter_get_hits(networkWorldPlayerActor(saved.first)) != saved.second) return false;
+    }
+    return !hitPoints.empty();
 }
 
 bool networkWorldRunVariableCapacitySmoke(bool (*capture)(EventSequence, WorldSnapshot&))
@@ -12514,6 +12636,17 @@ bool networkWorldCombatActionResolving()
     return combatActionResolving;
 }
 
+bool networkWorldRunStoryResolverSmoke(const std::function<bool()>& presentation)
+{
+    if (worldMode != NetworkLaunchMode::Host || !session.isActive()
+        || combatActionResolving || !presentation) return false;
+    struct ResolverScope {
+        ~ResolverScope() { combatActionResolving = false; }
+    } scope;
+    combatActionResolving = true;
+    return presentation();
+}
+
 void networkWorldCombatCompleteTurn(Object* actor, std::uint64_t expectedRevision)
 {
     if (worldMode != NetworkLaunchMode::Host
@@ -12699,10 +12832,29 @@ MultiplayerSaveError networkWorldCaptureMultiplayerSave(
     const ReconnectToken& guestReconnectToken,
     MultiplayerSaveSidecar& sidecar)
 {
+    return networkWorldCaptureMultiplayerSave(generation, saveDatDigest,
+        std::vector<std::pair<PlayerId, ReconnectToken>> { { kGuestPlayerId, guestReconnectToken } }, sidecar);
+}
+
+MultiplayerSaveError networkWorldCaptureMultiplayerSave(
+    std::uint64_t generation, std::uint64_t saveDatDigest,
+    const std::vector<std::pair<PlayerId, ReconnectToken>>& reconnectTokens,
+    MultiplayerSaveSidecar& sidecar)
+{
+    if (reconnectTokens.size() != remoteActors.size()) return MultiplayerSaveError::PlayerMissing;
+    std::size_t tokenIndex = 0;
+    for (const auto& entry : remoteActors) {
+        if (reconnectTokens[tokenIndex++].first.value != entry.first) return MultiplayerSaveError::PlayerMissing;
+    }
     if (worldMode != NetworkLaunchMode::Host || !session.isActive()) {
         return MultiplayerSaveError::PlayerMissing;
     }
     if (storyPresentation.active) return MultiplayerSaveError::InvalidActivity;
+    // Native scripts can grant inventory objects immediately before saving,
+    // before the next checkpoint has discovered their stable entity IDs.
+    for (PlayerId playerId : session.players().playerIds()) {
+        if (!registerUntrackedInventory(networkWorldPlayerActor(playerId))) return MultiplayerSaveError::InvalidOwnership;
+    }
     MultiplayerSaveSidecar captured;
     MultiplayerSaveError error = captureMultiplayerSave(session.players(),
         generation, saveDatDigest, captured);
@@ -12711,17 +12863,20 @@ MultiplayerSaveError networkWorldCaptureMultiplayerSave(
     captured.sharedActivity.assign(sharedActivity.begin(),
         sharedActivity.end());
     for (SavedPlayerCharacter& player : captured.players) {
-        if (player.playerId == kGuestPlayerId) {
-            player.reconnectToken = guestReconnectToken;
+        auto token = std::find_if(reconnectTokens.begin(), reconnectTokens.end(), [&](const auto& entry) {
+            return entry.first == player.playerId;
+        });
+        if (token != reconnectTokens.end()) {
+            player.reconnectToken = token->second;
             player.replacementAllowed = true;
         }
     }
-    Object* host = networkWorldPlayerActor(kHostPlayerId);
-    Object* guest = networkWorldPlayerActor(kGuestPlayerId);
     for (const auto& entry : worldItems) {
         Object* top = topEnvironmentOrSelf(entry.second);
-        PlayerId owner = top == host ? kHostPlayerId
-            : top == guest ? kGuestPlayerId : PlayerId {};
+        PlayerId owner;
+        auto actorId = session.entities().findEntity(top);
+        auto* player = actorId.has_value() ? session.players().findByActor(*actorId) : nullptr;
+        if (player != nullptr) owner = player->id;
         if (isValid(owner)) {
             captured.ownership.push_back({ entry.first, owner });
         }
@@ -12915,7 +13070,8 @@ void networkWorldLeave()
     lastSplitEntityId = {};
     storyPresentation = {};
     worldMode = NetworkLaunchMode::Disabled;
-    erasePeerActor();
+    worldLocalPlayerId = {};
+    eraseRemoteActors();
 }
 
 bool networkWorldInventoryTransferInProgress()
@@ -13046,7 +13202,7 @@ bool networkWorldRunCompanionCleanupSmoke(Object* retained)
 
 PartyExperienceResult networkWorldAwardPartyExperience(int xp)
 {
-    if (!session.isActive() || peerActor == nullptr) {
+    if (!session.isActive() || remoteActors.empty()) {
         return PartyExperienceResult::NotMultiplayer;
     }
     if (worldMode == NetworkLaunchMode::Join) {
@@ -13093,32 +13249,323 @@ PartyExperienceResult networkWorldAwardPartyExperience(int xp)
 
 bool networkWorldRunPartyExperienceSmokeTest()
 {
-    if (!session.isActive()) {
-        return false;
+    if (!networkWorldActive()) return false;
+    std::vector<std::pair<PlayerId, int>> previous;
+    for (PlayerId id : session.players().playerIds()) {
+        const auto* player = session.players().find(id);
+        if (player == nullptr) return false;
+        previous.emplace_back(id, player->build.experience);
     }
-    PlayerCharacterState* host = session.players().find(kHostPlayerId);
-    PlayerCharacterState* guest = session.players().find(kGuestPlayerId);
-    if (host == nullptr || guest == nullptr) {
-        return false;
+    const PartyExperienceResult result = networkWorldAwardPartyExperience(125);
+    const bool host = worldMode == NetworkLaunchMode::Host;
+    if (result != (host ? PartyExperienceResult::Applied : PartyExperienceResult::ReplicaIgnored)) return false;
+    for (const auto& saved : previous) {
+        if (session.players().find(saved.first)->build.experience != saved.second + (host ? 125 : 0)) return false;
     }
+    return true;
+}
 
-    int hostExperience = host->build.experience;
-    int guestExperience = guest->build.experience;
-    PartyExperienceResult result = networkWorldAwardPartyExperience(125);
-    if (worldMode == NetworkLaunchMode::Host) {
-        return result == PartyExperienceResult::Applied
-            && host->build.experience == hostExperience + 125
-            && guest->build.experience == guestExperience + 125;
+bool networkWorldRunRosterCombatSmokeTest()
+{
+    if (worldMode != NetworkLaunchMode::Host || !networkWorldActive()
+        || session.phase() != SessionPhase::Exploration || isInCombat()
+        || combatTurns.active() || activeSharedModal.has_value()
+        || pendingCombatStart.has_value() || combatActionResolving) return false;
+    auto roster = playerActorRoster();
+    if (!roster.has_value() || roster->size() < 3) return false;
+    Object* nativeLocal = obj_dude;
+    struct ActorState {
+        PlayerCharacterState* player;
+        Object* actor;
+        CharacterBuild build;
+        CritterObjectData critter;
+        int rotation;
+        int fid;
+        int frame;
+        int flags;
+    };
+    std::vector<ActorState> savedActors;
+    std::vector<Object*> initiative;
+    for (const auto& slot : *roster) {
+        auto* player = session.players().find(slot.playerId);
+        if (player == nullptr || anim_busy(slot.actor) == -1
+            || (slot.actor->data.critter.combat.results & (DAM_DEAD | DAM_KNOCKED_OUT | DAM_LOSE_TURN)) != 0) return false;
+        savedActors.push_back({ player, slot.actor, player->build, slot.actor->data.critter,
+            slot.actor->rotation, slot.actor->fid, slot.actor->frame, slot.actor->flags });
+        initiative.push_back(slot.actor);
     }
-    return worldMode == NetworkLaunchMode::Join
-        && result == PartyExperienceResult::ReplicaIgnored
-        && host->build.experience == hostExperience
-        && guest->build.experience == guestExperience;
+    WorldSnapshot baseline;
+    if (!networkWorldCaptureSnapshot({}, baseline)) return false;
+    auto baselineDigest = computeSnapshotDigest(baseline);
+    if (!baselineDigest) return false;
+    const auto savedTurns = combatTurns;
+    const auto savedInventories = openInventories;
+    const auto savedLootTurns = openLootTurns;
+    const auto savedLootTargets = activeLootTargets;
+    const auto savedNativeCombatState = combat_state;
+    const int savedFreeMove = combat_free_move;
+    const std::size_t savedDeferredCount = deferredEvents.size();
+    bool restored = false;
+    auto restore = [&]() -> bool {
+        bool success = true;
+        combat_state = savedNativeCombatState;
+        combat_free_move = savedFreeMove;
+        combatTurns = savedTurns;
+        openInventories = savedInventories;
+        openLootTurns = savedLootTurns;
+        activeLootTargets = savedLootTargets;
+        while (deferredEvents.size() > savedDeferredCount) deferredEvents.pop_back();
+        for (const ActorState& saved : savedActors) {
+            saved.player->build = saved.build;
+            saved.actor->data.critter = saved.critter;
+            Rect bounds {};
+            if (saved.actor->fid != saved.fid && obj_change_fid(saved.actor, saved.fid, &bounds) == -1) success = false;
+            if (obj_set_rotation(saved.actor, saved.rotation, &bounds) == -1
+                || obj_set_frame(saved.actor, saved.frame, &bounds) == -1) success = false;
+            saved.actor->flags = saved.flags;
+            tile_refresh_rect(&bounds, saved.actor->elevation);
+        }
+        if (session.phase() != SessionPhase::Exploration
+            && session.transitionTo(SessionPhase::Exploration) != LocalSessionError::None) success = false;
+        success = success && obj_dude == nativeLocal && localPlayerActor() == nativeLocal;
+        intface_redraw();
+        return success;
+    };
+    struct RestoreOnExit {
+        decltype(restore)& callback;
+        bool& result;
+        ~RestoreOnExit() { result = callback(); }
+    };
+    bool passed = false;
+    const char* gate = "begin";
+    {
+        RestoreOnExit cleanup { restore, restored };
+        passed = [&]() -> bool {
+            // Exercise the native executor without allocating a native combat
+            // list or entering the interactive turn loop. Native combat state
+            // and each actor's original build/resources are restored below.
+            if (session.transitionTo(SessionPhase::Combat) != LocalSessionError::None) return false;
+            combat_state |= COMBAT_STATE_0x01;
+            if (!networkWorldCombatBeginRound(initiative.data(), static_cast<int>(initiative.size()))) return false;
+            auto order = combatTurns.snapshot(combatClockMilliseconds());
+            if (order.initiative.size() != roster->size()) return false;
+            for (std::size_t index = 0; index < roster->size(); ++index) {
+                const auto& slot = (*roster)[index];
+                if (order.initiative[index].actorId != slot.actorId
+                    || order.initiative[index].ownerId != slot.playerId
+                    || (slot.actor != obj_dude && isPartyMember(slot.actor))) return false;
+            }
+            gate = "context_ap";
+            for (std::size_t index = 0; index < roster->size(); ++index) {
+                const auto& slot = (*roster)[index];
+                const auto& foreign = (*roster)[(index + 1) % roster->size()];
+                auto* player = session.players().find(slot.playerId);
+                ScopedActingPlayerContext context(*player, slot.actor);
+                player->build.baseStats[STAT_AGILITY] = static_cast<int>(slot.playerId.value) + 4;
+                player->build.perkRanks[PERK_QUICK_POCKETS] = static_cast<int>(slot.playerId.value % 2);
+                stat_recalc_derived(slot.actor);
+                if (actingPlayerState() != player || actingPlayerActor() != slot.actor
+                    || stat_level(slot.actor, STAT_AGILITY) != static_cast<int>(slot.playerId.value) + 4
+                    || networkWorldActiveCombatOwner() != std::optional<PlayerId> { slot.playerId }) return false;
+                const std::uint64_t revision = combatTurns.revision();
+                const int actionPoints = stat_level(slot.actor, STAT_MAXIMUM_ACTION_POINTS);
+                const int inventoryCost = 4 - static_cast<int>(slot.playerId.value % 2);
+                if (actionPoints < inventoryCost) return false;
+                slot.actor->data.critter.combat.ap = actionPoints;
+                const int foreignActionPoints = foreign.actor->data.critter.combat.ap;
+                if (commandExecutor.combatFace(foreign.actor,
+                        CombatFaceCommand { revision, (foreign.actor->rotation + 1) % ROTATION_COUNT }) != CommandExecutionStatus::InvalidAction
+                    || foreign.actor->data.critter.combat.ap != foreignActionPoints
+                    || commandExecutor.endTurn(slot.actor, foreign.playerId, EndTurnCommand { revision }).status != CommandExecutionStatus::InvalidAction) {
+                    gate = "foreign_turn";
+                    return false;
+                }
+                const int rotation = (slot.actor->rotation + 1) % ROTATION_COUNT;
+                if (commandExecutor.combatFace(slot.actor, CombatFaceCommand { revision, rotation }) != CommandExecutionStatus::Applied
+                    || slot.actor->rotation != rotation || slot.actor->data.critter.combat.ap != actionPoints) return false;
+                EquipmentCommand inventory;
+                inventory.turnRevision = revision;
+                inventory.activeHand = player->build.activeHand;
+                inventory.action = EquipmentAction::OpenInventory;
+                if (commandExecutor.setEquipment(slot.actor, inventory) != CommandExecutionStatus::Applied
+                    || slot.actor->data.critter.combat.ap != actionPoints - inventoryCost
+                    || commandExecutor.setEquipment(slot.actor, inventory) != CommandExecutionStatus::Applied
+                    || slot.actor->data.critter.combat.ap != actionPoints - inventoryCost
+                    || localPlayerActor() != nativeLocal) return false;
+                inventory.action = EquipmentAction::CloseInventory;
+                if (commandExecutor.setEquipment(slot.actor, inventory) != CommandExecutionStatus::Applied
+                    || commandExecutor.endTurn(slot.actor, slot.playerId, EndTurnCommand { revision }).status != CommandExecutionStatus::Applied
+                    || combatTurns.revision() != revision + 1) return false;
+            }
+            gate = "round";
+            return combatTurns.round() == 2 && networkWorldActiveCombatOwner() == std::optional<PlayerId> { kHostPlayerId };
+        }();
+    }
+    WorldSnapshot after;
+    bool preserved = restored && networkWorldCaptureSnapshot({}, after);
+    // Phase revisions remain monotonic across the temporary combat phase.
+    // Normalize that intentional revision change when checking all state.
+    after.phaseRevision = baseline.phaseRevision;
+    auto afterDigest = computeSnapshotDigest(after);
+    preserved = preserved && afterDigest && afterDigest.digest.overall == baselineDigest.digest.overall;
+    if (!passed || !preserved) {
+        std::fprintf(stderr, "NATIVE_ROSTER_COMBAT_FAIL players=%zu gate=%s restored=%d\n", roster->size(), gate, preserved);
+        return false;
+    }
+    std::fprintf(stderr,
+        "NATIVE_ROSTER_COMBAT_PASS players=%zu initiative=%zu context=1 ap=1 foreign_turn=1 all_turns=1 native_state_restored=1 obj_dude_identity=1 executor_fixture=1\n",
+        roster->size(), roster->size());
+    return true;
+}
+
+bool networkWorldRunRosterSmokeTest(bool mapTravel)
+{
+    const auto ids = networkWorldPlayerIds();
+    Object* nativeLocal = obj_dude;
+    auto fail = [](const char* gate) {
+        std::fprintf(stderr, "NATIVE_ROSTER_WORLD_FAIL gate=%s\n", gate);
+        return false;
+    };
+    if (ids.size() < 2 || ids.size() > kMaximumSessionPlayers
+        || remoteActors.size() + 1 != ids.size()
+        || localPlayerActor() != nativeLocal
+        || networkWorldPlayerActor(worldLocalPlayerId) != nativeLocal) return fail("local_identity");
+    for (PlayerId id : ids) {
+        Object* actor = networkWorldPlayerActor(id);
+        auto* player = session.players().find(id);
+        if (actor == nullptr || player == nullptr
+            || (id != worldLocalPlayerId && isPartyMember(actor))
+            || player->ownership != (id == worldLocalPlayerId ? PlayerOwnership::LocalControl : PlayerOwnership::RemoteControl)) {
+            return fail("native_roster");
+        }
+    }
+    std::vector<PlayerTransitionPlacement> placements;
+    WorldSnapshot before;
+    if (!capturePlayerPlacementRoster(placements)
+        || !validatePlayerPlacementRoster(placements)
+        || !networkWorldCaptureSnapshot({}, before)
+        || before.actors.size() != ids.size()) return fail("snapshot");
+    auto beforeDigest = computeSnapshotDigest(before);
+    WorldSnapshot forged = before;
+    forged.actors.back().ownerId = PlayerId { static_cast<std::uint32_t>(ids.size() + 1) };
+    forged.mapId = before.mapId == 12 ? 13 : 12;
+    forged.phaseRevision++;
+    std::vector<std::uint8_t> forgedBytes;
+    if (!beforeDigest || encodeSnapshot(forged, forgedBytes) != SnapshotError::None
+        || networkWorldApplySnapshot(forged)) return fail("unknown_snapshot_roster");
+    ElevatorTransitionedEvent forgedElevator { before.actors.front().entityId, 8,
+        forged.mapId, placements, before.phaseRevision + 2 };
+    forgedElevator.placements.back().playerId = forged.actors.back().ownerId;
+    if (networkWorldApplyPeerElevator(forgedElevator)) return fail("unknown_elevator_roster");
+    WorldSnapshot unchanged;
+    if (!networkWorldCaptureSnapshot({}, unchanged)) return fail("rejected_roster_capture");
+    auto unchangedDigest = computeSnapshotDigest(unchanged);
+    if (!unchangedDigest || unchangedDigest.digest.overall != beforeDigest.digest.overall
+        || obj_dude != nativeLocal || localPlayerActor() != nativeLocal) return fail("rejected_roster_mutation");
+    std::fprintf(stderr,
+        "NATIVE_ROSTER_WORLD_PASS stage=initialized players=%zu local=%u map=%d actors=%zu inventories=%zu obj_dude_identity=1 human_ai_excluded=1 canonical_placements=1 unknown_roster_rejected=1\n",
+        ids.size(), worldLocalPlayerId.value, map_data.field_34, before.actors.size(), before.items.size());
+    if (!mapTravel) return true;
+    if (worldMode != NetworkLaunchMode::Host || session.phase() != SessionPhase::Exploration) return fail("travel_authority");
+    for (const auto& entry : remoteActors) {
+        Object* actor = entry.second;
+        actor->data.critter.poison = static_cast<int>(entry.first + 7);
+        queue_remove_this(actor, EVENT_TYPE_POISON);
+        if (queue_add(1000000 + static_cast<int>(entry.first * 1000), actor, nullptr, EVENT_TYPE_POISON) != 0
+            || item_caps_adjust(actor, static_cast<int>(entry.first * 17)) != 0) return fail("rider_fixture");
+    }
+    if (!networkWorldCaptureSnapshot({}, before)) return fail("rider_fixture_snapshot");
+    struct RiderState {
+        PlayerId playerId;
+        EntityId actorId;
+        CharacterBuild build;
+        int hitPoints;
+        int poison;
+        int radiation;
+        int caps;
+        int poisonTimer;
+        std::vector<int> inventoryPids;
+    };
+    std::vector<RiderState> previous;
+    for (PlayerId id : ids) {
+        Object* actor = networkWorldPlayerActor(id);
+        RiderState saved { id, session.playerActorId(id), session.players().find(id)->build,
+            critter_get_hits(actor), actor->data.critter.poison, actor->data.critter.radiation,
+            item_caps_total(actor), 0, {} };
+        auto inventory = [&](auto&& self, Object* owner) -> void {
+            for (int index = 0; index < owner->data.inventory.length; ++index) {
+                const auto& item = owner->data.inventory.items[index];
+                saved.inventoryPids.push_back(item.item->pid);
+                saved.inventoryPids.push_back(item.quantity);
+                self(self, item.item);
+            }
+        };
+        inventory(inventory, actor);
+        for (const auto& timer : before.timedEvents) {
+            if (timer.ownerId == saved.actorId && timer.eventType == EVENT_TYPE_POISON) saved.poisonTimer = timer.time;
+        }
+        previous.push_back(std::move(saved));
+    }
+    const int destinationMap = map_data.field_34 == 12 ? 13 : 12;
+    if (session.transitionTo(SessionPhase::Transition) != LocalSessionError::None
+        || !loadSharedMap(destinationMap)) return fail("native_map_load");
+    Object* host = networkWorldPlayerActor(kHostPlayerId);
+    if (host == nullptr
+        || !placePlayerRosterAtDestination(kHostPlayerId, host->tile, host->elevation, host->rotation, true)
+        || !registerWorldObjects()
+        || session.transitionTo(SessionPhase::Exploration) != LocalSessionError::None) return fail("destination_roster");
+    for (const RiderState& saved : previous) {
+        Object* actor = networkWorldPlayerActor(saved.playerId);
+        if (actor == nullptr || session.playerActorId(saved.playerId) != saved.actorId) return fail("actor_identity_preservation");
+        if (saved.playerId == worldLocalPlayerId) continue;
+        if (session.players().find(saved.playerId)->build != saved.build
+            || critter_get_hits(actor) != saved.hitPoints
+            || actor->data.critter.poison != saved.poison || actor->data.critter.radiation != saved.radiation
+            || item_caps_total(actor) != saved.caps) return fail("actor_state_preservation");
+        std::vector<int> inventoryPids;
+        auto inventory = [&](auto&& self, Object* owner) -> void {
+            for (int index = 0; index < owner->data.inventory.length; ++index) {
+                const auto& item = owner->data.inventory.items[index];
+                inventoryPids.push_back(item.item->pid);
+                inventoryPids.push_back(item.quantity);
+                self(self, item.item);
+            }
+        };
+        inventory(inventory, actor);
+        if (inventoryPids != saved.inventoryPids) return fail("inventory_preservation");
+    }
+    WorldSnapshot after;
+    if (obj_dude != nativeLocal || localPlayerActor() != nativeLocal
+        || !networkWorldCaptureSnapshot({}, after) || after.actors.size() != ids.size()
+        || map_data.field_34 != destinationMap) return fail("post_travel_snapshot");
+    for (const RiderState& saved : previous) {
+        if (saved.playerId == worldLocalPlayerId) continue;
+        bool timerPresent = false;
+        for (const auto& timer : after.timedEvents) {
+            if (timer.ownerId == saved.actorId && timer.eventType == EVENT_TYPE_POISON
+                && timer.time == saved.poisonTimer) timerPresent = true;
+        }
+        if (!timerPresent || saved.poisonTimer == 0) return fail("persistent_timer_preservation");
+    }
+    std::fprintf(stderr,
+        "NATIVE_ROSTER_WORLD_PASS stage=map-travel players=%zu local=%u map=%d actors=%zu native_load=1 actor_ids_preserved=1 inventory_preserved=1 remote_timers_preserved=1 obj_dude_identity=1\n",
+        ids.size(), worldLocalPlayerId.value, destinationMap, after.actors.size());
+    return true;
+}
+
+std::vector<PlayerId> networkWorldPlayerIds()
+{
+    return session.isActive() ? session.players().playerIds() : std::vector<PlayerId> {};
+}
+
+PlayerId networkWorldLocalPlayerId()
+{
+    return session.isActive() ? worldLocalPlayerId : PlayerId {};
 }
 
 bool networkWorldActive()
 {
-    return session.isActive() && peerActor != nullptr;
+    return session.isActive() && remoteActors.size() + 1 == session.players().size();
 }
 
 bool networkWorldReplicaSessionActive()

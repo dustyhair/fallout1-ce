@@ -2088,11 +2088,13 @@ static void gmouse_3d_exit()
     if (gmouse_3d_initialized) {
         gmouse_3d_unlock_frames();
 
-        obj_mouse->flags &= ~OBJECT_NO_SAVE;
-        obj_mouse_flat->flags &= ~OBJECT_NO_SAVE;
+        obj_mouse->flags &= ~OBJECT_NO_REMOVE;
+        obj_mouse_flat->flags &= ~OBJECT_NO_REMOVE;
 
         obj_erase_object(obj_mouse, NULL);
         obj_erase_object(obj_mouse_flat, NULL);
+        obj_mouse = nullptr;
+        obj_mouse_flat = nullptr;
 
         gmouse_3d_initialized = false;
     }

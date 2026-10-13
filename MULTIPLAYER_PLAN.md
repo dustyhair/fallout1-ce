@@ -638,11 +638,12 @@ Exit condition: the compatibility campaign completes without unresolved authorit
 
 Development began on `multiplayer-four-player` on October 12, 2026 from
 `fdea936`. See [four-player development](docs/multiplayer/four-player-development.md)
-for the first connection/lobby/actor/transition changes and the remaining
-native gameplay and recovery work. Native launch modes still support two players.
+for implementation and acceptance evidence. This branch supports opt-in native
+sessions with two, three, or four total players, including per-player reconnect
+and repeated remote-actor save/load. Four-player campaign acceptance remains open.
 
 This milestone begins only after the two-player compatibility campaign is
-stable. Supporting a third or fourth guest should be the same architecture
+stable. Supporting three or four total players should be the same architecture
 change with a different configured maximum; the eventual product limit remains
 a separate decision:
 
@@ -735,8 +736,8 @@ High-value automated cases include:
 - A combat result consuming RNG once on the host and applying explicit values on the guest.
 - Agent runs with no LLM configured, proving deterministic scenarios do not depend on model availability.
 - Synthetic three-player readiness, initiative, voting, party reward, and loot
-  rotation tests for every new roster-shaped controller, even while the live
-  runtime is restricted to two players.
+  rotation tests for every new roster-shaped controller, plus installed-data
+  three/four-player tests on the expansion branch.
 
 Add a debug state hash for maps, global variables, objects, inventories, combat state, and player metadata. Compare the host hash with the guest's last applied snapshot during development. A mismatch should report the first divergent section rather than one opaque checksum.
 

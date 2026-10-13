@@ -109,15 +109,7 @@ static_assert(controlIndexAt(478, 267) == static_cast<int>(LobbyOption::Back));
 
 const CharacterCreationSheet* sheetForPlayer(PlayerId playerId)
 {
-    const CharacterCreationSheet* local = networkRuntimeLocalSheet();
-    if (local != nullptr && local->playerId == playerId) {
-        return local;
-    }
-    const CharacterCreationSheet* peer = networkRuntimePeerSheet();
-    if (peer != nullptr && peer->playerId == playerId) {
-        return peer;
-    }
-    return nullptr;
+    return networkRuntimeSheet(playerId);
 }
 
 std::string slotText(PlayerId playerId)
@@ -198,6 +190,14 @@ bool controlEnabled(LobbyOption option)
         break;
     }
     return false;
+}
+
+bool choosePlayerCount(int x, int y)
+{
+    char count[3] = { static_cast<char>('0' + networkRuntimePlayerCount()), '\0' };
+    if (win_get_str(count, 1, "Total players (2 to 4):", x, y) != 0) return false;
+    return count[0] >= '2' && count[0] <= '4'
+        && networkRuntimeSetPlayerCount(static_cast<std::size_t>(count[0] - '0'));
 }
 
 int paletteColor(int red, int green, int blue)
@@ -324,11 +324,11 @@ std::string screenSignature(
     int highlightedOption,
     const std::deque<LobbyChatMessage>& chatMessages)
 {
-    std::string signature = std::string(networkRuntimeStatus())
-        + "\n" + slotText(kHostPlayerId)
-        + "\n" + slotText(kGuestPlayerId)
-        + "\n" + notice
+    std::string signature = std::string(networkRuntimeStatus()) + "\n" + notice
         + "\n" + std::to_string(highlightedOption);
+    for (std::uint32_t id = 1; id <= networkRuntimePlayerCount(); ++id) {
+        signature += "\n" + slotText(PlayerId { id });
+    }
     for (const LobbyChatMessage& message : chatMessages) {
         signature += "\n" + std::to_string(message.playerId.value) + ":" + message.text;
     }
@@ -364,19 +364,29 @@ void drawLobby(int window,
         brightGreen);
 
     draw_line(buffer, kLobbyWidth, 154, 57, 486, 57, dimGreen);
-    draw_line(buffer, kLobbyWidth, 320, 68, 320, 142, dimGreen);
+    if (networkRuntimePlayerCount() == 2) draw_line(buffer, kLobbyWidth, 320, 68, 320, 142, dimGreen);
 
     text_font(101);
-    std::string host = slotText(kHostPlayerId);
-    std::string guest = slotText(kGuestPlayerId);
-    std::string hostStatus = slotStatus(kHostPlayerId);
-    std::string guestStatus = slotStatus(kGuestPlayerId);
-    text_to_buf(buffer + kLobbyWidth * 76 + 166, "NODE 01 // HOST", 145, kLobbyWidth, green);
-    text_to_buf(buffer + kLobbyWidth * 100 + 166, host.c_str(), 145, kLobbyWidth, brightGreen);
-    text_to_buf(buffer + kLobbyWidth * 126 + 166, hostStatus.c_str(), 145, kLobbyWidth, green);
-    text_to_buf(buffer + kLobbyWidth * 76 + 334, "NODE 02 // GUEST", 145, kLobbyWidth, green);
-    text_to_buf(buffer + kLobbyWidth * 100 + 334, guest.c_str(), 145, kLobbyWidth, brightGreen);
-    text_to_buf(buffer + kLobbyWidth * 126 + 334, guestStatus.c_str(), 145, kLobbyWidth, green);
+    if (networkRuntimePlayerCount() > 2) {
+        for (std::uint32_t id = 1; id <= networkRuntimePlayerCount(); ++id) {
+            const int y = 76 + static_cast<int>(id - 1) * 18;
+            std::string caption = std::to_string(id) + (id == 1 ? " HOST " : " ") + slotText(PlayerId { id });
+            const char* readiness = sheetForPlayer(PlayerId { id }) != nullptr ? "READY" : "WAITING";
+            text_to_buf(buffer + kLobbyWidth * y + 166, caption.c_str(), 238, kLobbyWidth, brightGreen);
+            text_to_buf(buffer + kLobbyWidth * y + 416, readiness, 68, kLobbyWidth, green);
+        }
+    } else {
+        std::string host = slotText(kHostPlayerId);
+        std::string guest = slotText(kGuestPlayerId);
+        std::string hostStatus = slotStatus(kHostPlayerId);
+        std::string guestStatus = slotStatus(kGuestPlayerId);
+        text_to_buf(buffer + kLobbyWidth * 76 + 166, "NODE 01 // HOST", 145, kLobbyWidth, green);
+        text_to_buf(buffer + kLobbyWidth * 100 + 166, host.c_str(), 145, kLobbyWidth, brightGreen);
+        text_to_buf(buffer + kLobbyWidth * 126 + 166, hostStatus.c_str(), 145, kLobbyWidth, green);
+        text_to_buf(buffer + kLobbyWidth * 76 + 334, "NODE 02 // GUEST", 145, kLobbyWidth, green);
+        text_to_buf(buffer + kLobbyWidth * 100 + 334, guest.c_str(), 145, kLobbyWidth, brightGreen);
+        text_to_buf(buffer + kLobbyWidth * 126 + 334, guestStatus.c_str(), 145, kLobbyWidth, green);
+    }
 
     draw_line(buffer, kLobbyWidth, 154, 151, 486, 151, dimGreen);
     text_to_buf(buffer + kLobbyWidth * 162 + 166, "NETWORK LINK", 145, kLobbyWidth, brightGreen);
@@ -474,7 +484,7 @@ ChatEntryResult enterChatMessage(int window, std::deque<LobbyChatMessage>& messa
     if (!networkRuntimeSendChatMessage(text.c_str())) {
         return ChatEntryResult::Failed;
     }
-    PlayerId localPlayer = networkRuntimeMode() == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
+    PlayerId localPlayer = networkRuntimePresentedPlayerId();
     agentJournalWriteChat("outgoing",
         localPlayer.value,
         localPlayer == kHostPlayerId ? "HOST" : "GUEST",
@@ -608,6 +618,8 @@ MultiplayerLobbyScreenResult multiplayerLobbyScreen()
                 std::uint16_t port;
                 if (!parseNetworkJoinEndpoint(std::string("127.0.0.1:") + hostPort, address, port)) {
                     notice = "ENTER A PORT BETWEEN 1 AND 65535.";
+                } else if (!choosePlayerCount(windowX + 180, windowY + 170)) {
+                    notice = "CHOOSE TWO, THREE OR FOUR PLAYERS.";
                 } else if (!networkRuntimeHost(port)) {
                     notice = "COULD NOT OPEN THE HOST PORT.";
                 } else {
@@ -626,7 +638,9 @@ MultiplayerLobbyScreenResult multiplayerLobbyScreen()
                     windowY + 170)
                     == 0
                 && joinEndpoint[0] != '\0') {
-                if (!networkRuntimeJoin(joinEndpoint)) {
+                if (!choosePlayerCount(windowX + 180, windowY + 170)) {
+                    notice = "CHOOSE THE SAME PLAYER COUNT AS THE HOST.";
+                } else if (!networkRuntimeJoin(joinEndpoint)) {
                     notice = "CHECK THE HOST ADDRESS AND TRY AGAIN.";
                 } else {
                     chatMessages.clear();

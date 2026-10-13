@@ -8,6 +8,7 @@
 
 #include "multiplayer/gameplay_wire.h"
 #include "multiplayer/protocol.h"
+#include "multiplayer/roster_network_lobby.h"
 
 namespace fallout {
 namespace multiplayer {
@@ -17,6 +18,7 @@ constexpr std::size_t kLobbyHeaderSize = 4;
 constexpr std::size_t kChatHeaderSize = 6;
 constexpr std::size_t kMaxQueuedChatMessages = 32;
 constexpr std::size_t kMaxPendingGameplayCommands = 64;
+constexpr std::size_t kMaxQueuedStoryCompletionsPerPeer = 4;
 constexpr std::uint16_t kRecoveryWireVersion = 4;
 constexpr std::size_t kRecoveryHeaderSize = 4;
 
@@ -137,7 +139,7 @@ bool isSupportedLiveEvent(const GameEventPayload& payload)
 
 } // namespace
 
-bool NetworkLobby::start(NetworkLaunchMode mode, SessionId sessionId, std::unique_ptr<Transport> transport)
+void NetworkLobby::resetSession(NetworkLaunchMode mode, SessionId sessionId)
 {
     stop();
     _mode = mode;
@@ -169,6 +171,20 @@ bool NetworkLobby::start(NetworkLaunchMode mode, SessionId sessionId, std::uniqu
     _recovering = false;
     _eventJournal.clear();
     _diagnostics.reset();
+    _roster = false;
+    _localPlayerId = mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
+    _incomingPlayer = {};
+    _sendTarget = {};
+    _lastCommandOrigin = {};
+    _lastRecoveryOrigin = {};
+    _endingAcknowledgements.clear();
+    _rosterSheets = {};
+    _playerActors = {};
+}
+
+bool NetworkLobby::start(NetworkLaunchMode mode, SessionId sessionId, std::unique_ptr<Transport> transport)
+{
+    resetSession(mode, sessionId);
 
     if ((mode != NetworkLaunchMode::Host && mode != NetworkLaunchMode::Join)
         || sessionId.value == 0
@@ -184,6 +200,151 @@ bool NetworkLobby::start(NetworkLaunchMode mode, SessionId sessionId, std::uniqu
     return true;
 }
 
+bool NetworkLobby::initializeRoster(SessionId sessionId, PlayerId localPlayerId,
+    const std::vector<CharacterCreationSheet>& sheets)
+{
+    resetSession(localPlayerId == kHostPlayerId ? NetworkLaunchMode::Host : NetworkLaunchMode::Join, sessionId);
+    if (sessionId.value == 0 || sheets.size() < 2 || sheets.size() > kMaximumSessionPlayers
+        || localPlayerId.value == 0 || localPlayerId.value > sheets.size()) {
+        fail(NetworkLobbyError::InvalidStart);
+        return false;
+    }
+    for (const auto& sheet : sheets) {
+        if (validateCharacterSheet(sheet) != CharacterLobbyError::None
+            || sheet.playerId.value > sheets.size()
+            || _rosterSheets[sheet.playerId.value - 1].has_value()) {
+            fail(NetworkLobbyError::InvalidStart);
+            return false;
+        }
+        _rosterSheets[sheet.playerId.value - 1] = sheet;
+        _playerActors[sheet.playerId.value - 1] = EntityId { sheet.playerId.value };
+    }
+    for (std::size_t index = 0; index < sheets.size(); index++) {
+        if (!_rosterSheets[index].has_value()) {
+            fail(NetworkLobbyError::InvalidStart);
+            return false;
+        }
+    }
+    _roster = true;
+    _localPlayerId = localPlayerId;
+    _localSheet = *_rosterSheets[localPlayerId.value - 1];
+    _peerSheet = *_rosterSheets[localPlayerId == kHostPlayerId ? 1 : 0];
+    _state = NetworkLobbyState::Ready;
+    _startRequested = true;
+    return true;
+}
+
+bool NetworkLobby::startRosterHost(SessionId sessionId,
+    const std::vector<CharacterCreationSheet>& sheets, std::vector<NetworkPeerStream> peers)
+{
+    if (!initializeRoster(sessionId, kHostPlayerId, sheets)) return false;
+    if (peers.size() != sheets.size() - 1) {
+        fail(NetworkLobbyError::InvalidStart);
+        return false;
+    }
+    for (auto& peer : peers) {
+        if (peer.playerId.value < 2 || sheet(peer.playerId) == nullptr
+            || peer.transport == nullptr || !peer.transport->isConnected()
+            || peer.nextSendSequence < 2 || peer.nextReceiveSequence < 2
+            || peer.nextSendSequence == std::numeric_limits<std::uint64_t>::max()
+            || peer.nextReceiveSequence == std::numeric_limits<std::uint64_t>::max()
+            || _rosterPeers[peer.playerId.value - 1].transport != nullptr) {
+            fail(NetworkLobbyError::InvalidStart);
+            return false;
+        }
+        auto& slot = _rosterPeers[peer.playerId.value - 1];
+        slot.transport = std::move(peer.transport);
+        slot.nextSend = peer.nextSendSequence;
+        slot.nextReceive = peer.nextReceiveSequence;
+    }
+    return true;
+}
+
+bool NetworkLobby::startRosterGuest(SessionId sessionId, PlayerId localPlayerId,
+    const std::vector<CharacterCreationSheet>& sheets, NetworkPeerStream host)
+{
+    if (!initializeRoster(sessionId, localPlayerId, sheets)) return false;
+    if (localPlayerId == kHostPlayerId || host.playerId != kHostPlayerId
+        || host.transport == nullptr || !host.transport->isConnected()
+        || host.nextSendSequence < 2 || host.nextReceiveSequence < 2
+        || host.nextSendSequence == std::numeric_limits<std::uint64_t>::max()
+        || host.nextReceiveSequence == std::numeric_limits<std::uint64_t>::max()) {
+        fail(NetworkLobbyError::InvalidStart);
+        return false;
+    }
+    _transport = std::move(host.transport);
+    _nextSendSequence = host.nextSendSequence;
+    _nextReceiveSequence = host.nextReceiveSequence;
+    return true;
+}
+
+bool NetworkLobby::rosterHost() const { return _roster && _mode == NetworkLaunchMode::Host; }
+bool NetworkLobby::hasSendTransport() const { return rosterHost() || _transport != nullptr; }
+PlayerId NetworkLobby::localPlayerId() const { return _localPlayerId; }
+
+EntityId NetworkLobby::playerActorId(PlayerId playerId) const
+{
+    if (!_roster) return EntityId { playerId.value };
+    return playerId.value > 0 && playerId.value <= _playerActors.size()
+        ? _playerActors[playerId.value - 1] : EntityId {};
+}
+
+EntityId NetworkLobby::localActorId() const { return playerActorId(_localPlayerId); }
+
+PlayerId NetworkLobby::incomingPlayerId() const
+{
+    return rosterHost() ? _incomingPlayer : (_mode == NetworkLaunchMode::Host ? kGuestPlayerId : kHostPlayerId);
+}
+
+bool NetworkLobby::setPlayerActor(PlayerId playerId, EntityId actorId)
+{
+    if (!_roster || sheet(playerId) == nullptr || !isValid(actorId)) return false;
+    for (std::size_t index = 0; index < _playerActors.size(); index++) {
+        if (index != playerId.value - 1 && _playerActors[index] == actorId) return false;
+    }
+    _playerActors[playerId.value - 1] = actorId;
+    return true;
+}
+
+const CharacterCreationSheet* NetworkLobby::sheet(PlayerId playerId) const
+{
+    if (_roster) {
+        if (playerId.value == 0 || playerId.value > _rosterSheets.size()) return nullptr;
+        const auto& value = _rosterSheets[playerId.value - 1];
+        return value.has_value() ? &*value : nullptr;
+    }
+    if (_localSheet && _localSheet->playerId == playerId) return &*_localSheet;
+    if (_peerSheet && _peerSheet->playerId == playerId) return &*_peerSheet;
+    return nullptr;
+}
+
+std::vector<PlayerId> NetworkLobby::connectedPeerIds() const
+{
+    std::vector<PlayerId> result;
+    if (rosterHost()) {
+        for (std::size_t index = 1; index < _rosterPeers.size(); index++) {
+            if (_rosterPeers[index].transport && _rosterPeers[index].transport->isConnected())
+                result.push_back(PlayerId { static_cast<std::uint32_t>(index + 1) });
+        }
+    } else if (_transport && _transport->isConnected()) {
+        result.push_back(_mode == NetworkLaunchMode::Host ? kGuestPlayerId : kHostPlayerId);
+    }
+    return result;
+}
+
+bool NetworkLobby::peerConnected(PlayerId playerId) const
+{
+    const auto ids = connectedPeerIds();
+    return std::find(ids.begin(), ids.end(), playerId) != ids.end();
+}
+
+NetworkLobbyError NetworkLobby::peerError(PlayerId playerId) const
+{
+    if (rosterHost() && playerId.value >= 2 && playerId.value <= _rosterPeers.size())
+        return _rosterPeers[playerId.value - 1].error;
+    return _error;
+}
+
 bool NetworkLobby::sendLocalMove(
     int destinationTile,
     int elevation,
@@ -192,8 +353,8 @@ bool NetworkLobby::sendLocalMove(
     const std::vector<std::uint8_t>& path,
     std::uint32_t phaseRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         ActorMovementStartedEvent { actorId, destinationTile, elevation, running, startingTile, path },
         MoveCommand { destinationTile, elevation, running },
@@ -202,8 +363,8 @@ bool NetworkLobby::sendLocalMove(
 
 bool NetworkLobby::sendLocalDoorUse(EntityId targetId, std::uint32_t phaseRevision, std::uint64_t turnRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         DoorUseStartedEvent { actorId, targetId },
         InteractCommand { targetId, turnRevision },
@@ -212,8 +373,8 @@ bool NetworkLobby::sendLocalDoorUse(EntityId targetId, std::uint32_t phaseRevisi
 
 bool NetworkLobby::sendLocalPickup(EntityId targetId, std::uint32_t phaseRevision, std::uint64_t turnRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         ItemPickupStartedEvent { actorId, targetId },
         PickupCommand { targetId, turnRevision },
@@ -222,8 +383,8 @@ bool NetworkLobby::sendLocalPickup(EntityId targetId, std::uint32_t phaseRevisio
 
 bool NetworkLobby::sendLocalLoot(EntityId targetId, std::uint32_t phaseRevision, std::uint64_t turnRevision, bool targetChange)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         LootStartedEvent { actorId, targetId, turnRevision },
         LootCommand { targetId, turnRevision, targetChange },
@@ -233,8 +394,8 @@ bool NetworkLobby::sendLocalLoot(EntityId targetId, std::uint32_t phaseRevision,
 bool NetworkLobby::sendLocalSkillUse(EntityId targetId, ExplorationSkill skill, std::uint32_t phaseRevision,
     std::uint64_t turnRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         SkillUseStartedEvent { actorId, targetId, skill },
         UseSkillCommand { targetId, skill, turnRevision },
@@ -243,8 +404,8 @@ bool NetworkLobby::sendLocalSkillUse(EntityId targetId, ExplorationSkill skill, 
 
 bool NetworkLobby::sendLocalItemUse(EntityId itemId, EntityId targetId, std::uint32_t phaseRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         ItemUseStartedEvent { actorId, itemId, targetId },
         UseItemOnCommand { itemId, targetId },
@@ -253,8 +414,8 @@ bool NetworkLobby::sendLocalItemUse(EntityId itemId, EntityId targetId, std::uin
 
 bool NetworkLobby::sendLocalElevator(std::int32_t elevatorType, std::int32_t destinationLevel, std::uint32_t phaseRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         ElevatorTransitionedEvent { actorId, elevatorType, 0,
             { PlayerTransitionPlacement { playerId, actorId, 0, 0, 0 } }, phaseRevision },
@@ -264,8 +425,8 @@ bool NetworkLobby::sendLocalElevator(std::int32_t elevatorType, std::int32_t des
 
 bool NetworkLobby::sendLocalExitGrid(EntityId exitId, std::uint32_t phaseRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         ExitGridTransitionedEvent {
             actorId,
@@ -280,8 +441,8 @@ bool NetworkLobby::sendLocalExitGrid(EntityId exitId, std::uint32_t phaseRevisio
 
 bool NetworkLobby::sendLocalSceneryTransition(EntityId transitionId, std::uint32_t phaseRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         SceneryTransitionedEvent {
             actorId,
@@ -296,8 +457,8 @@ bool NetworkLobby::sendLocalSceneryTransition(EntityId transitionId, std::uint32
 
 bool NetworkLobby::sendLocalRest(std::int32_t minutes, std::uint32_t phaseRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         RestStateChangedEvent { actorId, minutes, false, 1, phaseRevision },
         RestCommand { minutes },
@@ -307,8 +468,8 @@ bool NetworkLobby::sendLocalRest(std::int32_t minutes, std::uint32_t phaseRevisi
 bool NetworkLobby::sendLocalAttack(EntityId targetId, std::int32_t hitMode,
     std::int32_t hitLocation, std::uint64_t turnRevision, std::uint32_t phaseRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         AttackStartedEvent { actorId, targetId, hitMode, hitLocation },
         AttackCommand { targetId, hitMode, hitLocation, turnRevision },
@@ -320,8 +481,7 @@ bool NetworkLobby::sendLocalEndTurn(std::uint64_t turnRevision, std::uint32_t ph
     if (_mode != NetworkLaunchMode::Join) {
         return false;
     }
-    EntityId actorId { _mode == NetworkLaunchMode::Host
-            ? kHostPlayerId.value : kGuestPlayerId.value };
+    EntityId actorId = localActorId();
     return sendLocalAction(
         CombatTurnStateChangedEvent { actorId, SessionPhase::Combat, phaseRevision, {} },
         EndTurnCommand { turnRevision }, phaseRevision, SessionPhase::Combat);
@@ -331,7 +491,7 @@ bool NetworkLobby::sendLocalCombatMove(std::int32_t tile,
     std::int32_t elevation, bool running, std::uint64_t turnRevision,
     std::uint32_t phaseRevision)
 {
-    EntityId actorId { kGuestPlayerId.value };
+    EntityId actorId = localActorId();
     return _mode == NetworkLaunchMode::Join && sendLocalAction(
         CombatActionResolvedEvent { actorId, CombatActionKind::Move,
             {}, turnRevision, phaseRevision },
@@ -342,7 +502,7 @@ bool NetworkLobby::sendLocalCombatMove(std::int32_t tile,
 bool NetworkLobby::sendLocalCombatItem(EntityId itemId, EntityId targetId,
     std::uint64_t turnRevision, std::uint32_t phaseRevision, std::int32_t timerSeconds)
 {
-    EntityId actorId { kGuestPlayerId.value };
+    EntityId actorId = localActorId();
     return _mode == NetworkLaunchMode::Join && sendLocalAction(
         CombatActionResolvedEvent { actorId, CombatActionKind::UseItem,
             itemId, turnRevision, phaseRevision },
@@ -354,7 +514,7 @@ bool NetworkLobby::sendLocalCombatReload(EntityId weaponId,
     std::int32_t hitMode, std::uint64_t turnRevision,
     std::uint32_t phaseRevision)
 {
-    EntityId actorId { kGuestPlayerId.value };
+    EntityId actorId = localActorId();
     return _mode == NetworkLaunchMode::Join && sendLocalAction(
         CombatActionResolvedEvent { actorId, CombatActionKind::Reload,
             weaponId, turnRevision, phaseRevision },
@@ -364,26 +524,26 @@ bool NetworkLobby::sendLocalCombatReload(EntityId weaponId,
 
 bool NetworkLobby::sendLocalInventoryAction(const InventoryActionCommand& command, std::uint32_t phaseRevision)
 {
-    return sendLocalAction(EquipmentChangedEvent { EntityId { kGuestPlayerId.value } },
+    return sendLocalAction(EquipmentChangedEvent { localActorId() },
         command, phaseRevision, command.turnRevision == 0
             ? SessionPhase::Exploration : SessionPhase::Combat);
 }
 
 bool NetworkLobby::sendLocalStartCombat(const StartCombatCommand& command, std::uint32_t phaseRevision)
 {
-    return sendLocalAction(CombatRequestedEvent { EntityId { kGuestPlayerId.value } },
+    return sendLocalAction(CombatRequestedEvent { localActorId() },
         command, phaseRevision, SessionPhase::Exploration);
 }
 
 bool NetworkLobby::sendLocalCharacterAdvance(const CharacterAdvanceCommand& command, std::uint32_t phaseRevision)
 {
-    return sendLocalAction(EquipmentChangedEvent { EntityId { kGuestPlayerId.value } },
+    return sendLocalAction(EquipmentChangedEvent { localActorId() },
         command, phaseRevision, SessionPhase::Exploration);
 }
 
 bool NetworkLobby::sendLocalEquipment(const EquipmentCommand& equipment, std::uint32_t phaseRevision)
 {
-    return sendLocalAction(EquipmentChangedEvent { EntityId { kGuestPlayerId.value } },
+    return sendLocalAction(EquipmentChangedEvent { localActorId() },
         equipment, phaseRevision, equipment.turnRevision == 0
             ? SessionPhase::Exploration : SessionPhase::Combat);
 }
@@ -391,7 +551,7 @@ bool NetworkLobby::sendLocalEquipment(const EquipmentCommand& equipment, std::ui
 bool NetworkLobby::sendLocalCombatFace(std::int32_t rotation,
     std::uint64_t turnRevision, std::uint32_t phaseRevision)
 {
-    EntityId actorId { kGuestPlayerId.value };
+    EntityId actorId = localActorId();
     return _mode == NetworkLaunchMode::Join && sendLocalAction(
         CombatActionResolvedEvent { actorId, CombatActionKind::Face,
             {}, turnRevision, phaseRevision },
@@ -402,7 +562,7 @@ bool NetworkLobby::sendLocalCombatFace(std::int32_t rotation,
 bool NetworkLobby::sendLocalTalk(EntityId targetId, std::uint32_t phaseRevision)
 {
     return _mode == NetworkLaunchMode::Join && sendLocalAction(
-        DialogueRequestedEvent { EntityId { kGuestPlayerId.value }, targetId, phaseRevision + 1 },
+        DialogueRequestedEvent { localActorId(), targetId, phaseRevision + 1 },
         TalkCommand { targetId }, phaseRevision);
 }
 
@@ -410,7 +570,7 @@ bool NetworkLobby::sendLocalDialogueVote(std::uint64_t revision,
     std::uint8_t option, std::uint32_t phaseRevision)
 {
     return _mode == NetworkLaunchMode::Join && sendLocalAction(
-        DialogueVoteRecordedEvent { EntityId { kGuestPlayerId.value }, revision, option },
+        DialogueVoteRecordedEvent { localActorId(), revision, option },
         DialogueVoteCommand { revision, option }, phaseRevision,
         SessionPhase::Dialogue);
 }
@@ -434,8 +594,8 @@ bool NetworkLobby::sendLocalDirectTrade(const DirectTradeCommand& trade,
 
 bool NetworkLobby::sendLocalSharedModal(SharedModalKind kind, bool open, SessionPhase currentPhase, std::uint32_t phaseRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     SessionPhase phase = open ? sharedModalPhase(kind) : SessionPhase::Exploration;
     return sendLocalAction(
         SharedModalStateChangedEvent { actorId, kind, open, phase, phaseRevision },
@@ -446,7 +606,7 @@ bool NetworkLobby::sendLocalSharedModal(SharedModalKind kind, bool open, Session
 
 bool NetworkLobby::sendLocalWorldMapRoute(const WorldMapRouteCommand& route, std::uint32_t phaseRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
+    PlayerId playerId = _localPlayerId;
     return sendLocalAction(
         WorldMapRouteSelectedEvent { EntityId { playerId.value }, route.targetX, route.targetY, route.clear },
         route,
@@ -464,8 +624,8 @@ bool NetworkLobby::sendLocalInventoryTransfer(EntityId sourceId,
     ItemDescriptor itemDescriptor,
     std::uint64_t turnRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         InventoryTransferredEvent { actorId, sourceId, destinationId, itemId, quantity, sourceQuantity, remainderItemId, itemDescriptor },
         InventoryTransferCommand { sourceId, destinationId, itemId, quantity, sourceQuantity, itemDescriptor, turnRevision },
@@ -482,8 +642,8 @@ bool NetworkLobby::sendLocalItemDrop(EntityId sourceId,
     std::int32_t elevation,
     ItemDescriptor itemDescriptor)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         ItemDroppedEvent { actorId, sourceId, itemId, quantity, sourceQuantity, remainderItemId, tile, elevation, itemDescriptor },
         ItemDropCommand { sourceId, itemId, quantity, sourceQuantity, itemDescriptor },
@@ -492,8 +652,8 @@ bool NetworkLobby::sendLocalItemDrop(EntityId sourceId,
 
 bool NetworkLobby::sendLocalFacing(int rotation, std::uint32_t phaseRevision)
 {
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
-    EntityId actorId { playerId.value };
+    PlayerId playerId = _localPlayerId;
+    EntityId actorId = playerActorId(playerId);
     return sendLocalAction(
         ActorFacingChangedEvent { actorId, rotation },
         FaceCommand { rotation },
@@ -506,7 +666,7 @@ bool NetworkLobby::sendLocalAction(
     std::uint32_t phaseRevision,
     SessionPhase phaseOverride)
 {
-    bool connected = _state == NetworkLobbyState::Ready && _transport != nullptr;
+    bool connected = _state == NetworkLobbyState::Ready && hasSendTransport();
     bool hostContinuing = _mode == NetworkLaunchMode::Host && _state == NetworkLobbyState::Disconnected;
     if ((!connected && !hostContinuing) || !_startRequested) {
         return false;
@@ -515,13 +675,13 @@ bool NetworkLobby::sendLocalAction(
         return false;
     }
 
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
+    PlayerId playerId = _localPlayerId;
     if (_mode == NetworkLaunchMode::Join) {
         if (_pendingCommands.size() >= kMaxPendingGameplayCommands) return false;
         GameCommand command;
         command.sequence.value = _nextLocalCommandSequence;
         command.playerId = playerId;
-        command.actorId = EntityId { playerId.value };
+        command.actorId = playerActorId(playerId);
         const SharedModalCommand* modal = std::get_if<SharedModalCommand>(&commandPayload);
         command.expectedPhase = phaseOverride != SessionPhase::Lobby
             ? phaseOverride
@@ -565,10 +725,11 @@ bool NetworkLobby::sendLocalAction(
 
 bool NetworkLobby::sendCommandOutcome(AuthoritativeCommandResult outcome)
 {
+    if (rosterHost()) return sendCommandOutcome(_lastCommandOrigin, std::move(outcome));
     if (_mode != NetworkLaunchMode::Host
         || (_state != NetworkLobbyState::Ready && _state != NetworkLobbyState::Disconnected)
         || !_startRequested
-        || (_state == NetworkLobbyState::Ready && _transport == nullptr)) {
+        || (_state == NetworkLobbyState::Ready && !hasSendTransport())) {
         return false;
     }
 
@@ -591,6 +752,29 @@ bool NetworkLobby::sendCommandOutcome(AuthoritativeCommandResult outcome)
     }
     return !outcome.event.has_value()
         || outcome.replayed
+        || sendAuthoritativeEvent(std::move(*outcome.event));
+}
+
+bool NetworkLobby::sendCommandOutcome(PlayerId origin, AuthoritativeCommandResult outcome)
+{
+    if (!rosterHost()) {
+        return origin == kGuestPlayerId && sendCommandOutcome(std::move(outcome));
+    }
+    if (_state != NetworkLobbyState::Ready || !_startRequested
+        || origin.value < 2 || sheet(origin) == nullptr) return false;
+    if (outcome.event.has_value() && !outcome.replayed) {
+        outcome.event->sequence.value = _nextEventSequence;
+        outcome.result.firstEventSequence = outcome.event->sequence;
+        outcome.result.eventCount = 1;
+    }
+    ProtocolEnvelope envelope;
+    envelope.sessionId = _sessionId;
+    envelope.sequence = nextSendSequence(origin);
+    if (encodeCommandResult(outcome.result, envelope) != GameplayWireError::None) return false;
+    if (peerConnected(origin)) sendToRosterPeer(origin, std::move(envelope));
+    // The authoritative effect belongs to the whole party even if its origin
+    // disconnected before the result could be delivered.
+    return !outcome.event.has_value() || outcome.replayed
         || sendAuthoritativeEvent(std::move(*outcome.event));
 }
 
@@ -641,6 +825,9 @@ bool NetworkLobby::sendAuthoritativeEvent(GameEvent event)
         fail(NetworkLobbyError::EncodeFailed);
         return false;
     }
+    if (rosterHost()) {
+        for (PlayerId peer : connectedPeerIds()) notePublishedEvent(peer, event.sequence);
+    }
     if (_state == NetworkLobbyState::Ready && !sendGameplayEnvelope(std::move(envelope))) {
         if (_state != NetworkLobbyState::Disconnected) {
             return false;
@@ -653,6 +840,13 @@ bool NetworkLobby::sendAuthoritativeEvent(GameEvent event)
 
 bool NetworkLobby::sendGameplayEnvelope(ProtocolEnvelope envelope)
 {
+    if (rosterHost()) {
+        if (isValid(_sendTarget)) return sendToRosterPeer(_sendTarget, std::move(envelope));
+        for (PlayerId peer : connectedPeerIds()) {
+            sendToRosterPeer(peer, envelope);
+        }
+        return _state == NetworkLobbyState::Ready;
+    }
     Packet packet;
     if (encodeEnvelope(envelope, packet) != ProtocolError::None) {
         fail(NetworkLobbyError::EncodeFailed);
@@ -677,6 +871,49 @@ bool NetworkLobby::sendGameplayEnvelope(ProtocolEnvelope envelope)
     return true;
 }
 
+bool NetworkLobby::sendToRosterPeer(PlayerId playerId, ProtocolEnvelope envelope)
+{
+    if (!rosterHost() || playerId.value < 2 || sheet(playerId) == nullptr) return false;
+    RosterPeer& peer = _rosterPeers[playerId.value - 1];
+    if (peer.transport == nullptr) return false;
+    if (peer.nextSend == std::numeric_limits<std::uint64_t>::max()) {
+        closeRosterPeer(playerId, NetworkLobbyError::ProtocolError);
+        return false;
+    }
+    envelope.sequence = peer.nextSend;
+    Packet packet;
+    if (encodeEnvelope(envelope, packet) != ProtocolError::None) {
+        fail(NetworkLobbyError::EncodeFailed);
+        return false;
+    }
+    peer.nextSend++;
+    if (peer.transport->send(std::move(packet)) != TransportSendResult::Sent) {
+        closeRosterPeer(playerId, NetworkLobbyError::Disconnected);
+        return false;
+    }
+    _diagnostics.recordEnvelope(ProtocolDiagnosticDirection::Sent, envelope);
+    return true;
+}
+
+void NetworkLobby::closeRosterPeer(PlayerId playerId, NetworkLobbyError error)
+{
+    if (playerId.value < 2 || playerId.value > _rosterPeers.size()) return;
+    RosterPeer& peer = _rosterPeers[playerId.value - 1];
+    if (peer.transport != nullptr) peer.transport->close();
+    peer.transport.reset();
+    peer.error = error;
+    _recoveryRequests.erase(std::remove_if(_recoveryRequests.begin(), _recoveryRequests.end(),
+        [playerId](const PeerRecoveryRequest& request) { return request.playerId == playerId; }), _recoveryRequests.end());
+}
+
+bool NetworkLobby::disconnectPeer(PlayerId playerId)
+{
+    if (!peerConnected(playerId)) return false;
+    if (rosterHost()) closeRosterPeer(playerId, NetworkLobbyError::Disconnected);
+    else markDisconnected();
+    return true;
+}
+
 std::optional<GameCommand> NetworkLobby::takePeerCommand()
 {
     if (_peerCommands.empty()) {
@@ -684,6 +921,7 @@ std::optional<GameCommand> NetworkLobby::takePeerCommand()
     }
     GameCommand command = std::move(_peerCommands.front());
     _peerCommands.pop_front();
+    _lastCommandOrigin = command.playerId;
     return command;
 }
 
@@ -737,7 +975,7 @@ bool NetworkLobby::confirmPeerEventApplied(EventSequence sequence)
     _lastAppliedEventSequence = sequence;
     if (_state != NetworkLobbyState::Ready) return true;
     std::vector<std::uint8_t> body;
-    appendUInt32(body, kGuestPlayerId.value);
+    appendUInt32(body, _localPlayerId.value);
     appendUInt64(body, sequence.value);
     return sendRecoveryMessage(static_cast<std::uint8_t>(RecoveryMessageType::Applied), body);
 }
@@ -758,7 +996,7 @@ bool NetworkLobby::confirmSnapshotApplied(EventSequence sequence)
         _peerEvents.end());
     if (_state != NetworkLobbyState::Ready) return true;
     std::vector<std::uint8_t> body;
-    appendUInt32(body, kGuestPlayerId.value);
+    appendUInt32(body, _localPlayerId.value);
     appendUInt64(body, sequence.value);
     return sendRecoveryMessage(static_cast<std::uint8_t>(RecoveryMessageType::Applied), body);
 }
@@ -773,7 +1011,7 @@ bool NetworkLobby::requestRecovery(EventSequence lastApplied)
     if (_mode != NetworkLaunchMode::Join
         || _state != NetworkLobbyState::Ready
         || !_startRequested
-        || _transport == nullptr
+        || !hasSendTransport()
         || lastApplied.value > _lastAppliedEventSequence.value
         || lastApplied.value == std::numeric_limits<std::uint64_t>::max()) {
         return false;
@@ -815,20 +1053,30 @@ bool NetworkLobby::beginReconnectRecovery(EventSequence lastApplied)
 
 std::optional<EventSequence> NetworkLobby::takeRecoveryRequest()
 {
-    if (_recoveryRequests.empty()) {
-        return std::nullopt;
+    auto request = takePeerRecoveryRequest();
+    return request.has_value() ? std::optional<EventSequence>(request->lastApplied) : std::nullopt;
+}
+
+std::optional<PeerRecoveryRequest> NetworkLobby::takePeerRecoveryRequest()
+{
+    while (!_recoveryRequests.empty()) {
+        PeerRecoveryRequest request = _recoveryRequests.front();
+        _recoveryRequests.pop_front();
+        if (rosterHost() && !peerConnected(request.playerId)) continue;
+        _lastRecoveryOrigin = request.playerId;
+        return request;
     }
-    EventSequence sequence = _recoveryRequests.front();
-    _recoveryRequests.pop_front();
-    return sequence;
+    return std::nullopt;
 }
 
 bool NetworkLobby::sendRecovery(EventSequence lastApplied, const WorldSnapshot& snapshot)
 {
+    if (rosterHost() && !isValid(_sendTarget))
+        return sendRecovery(_lastRecoveryOrigin, lastApplied, snapshot);
     if (_mode != NetworkLaunchMode::Host
         || _state != NetworkLobbyState::Ready
         || !_startRequested
-        || _transport == nullptr) {
+        || !hasSendTransport()) {
         return false;
     }
 
@@ -845,14 +1093,18 @@ bool NetworkLobby::sendRecovery(EventSequence lastApplied, const WorldSnapshot& 
                 || std::holds_alternative<CombatActionResolvedEvent>(event.payload)
                 || std::holds_alternative<PartyExperienceAwardedEvent>(event.payload);
         });
+    bool completeStateRequired = rosterHost() && (snapshot.phase == SessionPhase::Ending
+        || snapshot.story.active || (isValid(_sendTarget)
+            && _rosterPeers[_sendTarget.value - 1].checkpointRequired));
     if (replay.status == EventReplayStatus::SnapshotRequired
-        || combatEffectsRequireSnapshot) {
+        || combatEffectsRequireSnapshot || completeStateRequired) {
         if (snapshot.lastIncludedEvent != _eventJournal.latestSequence()) {
             return false;
         }
         std::vector<std::uint8_t> encodedSnapshot;
-        if (encodeSnapshot(snapshot, encodedSnapshot) != SnapshotError::None
-            || !sendRecoveryMessage(static_cast<std::uint8_t>(RecoveryMessageType::Snapshot), encodedSnapshot)) {
+        if (encodeSnapshot(snapshot, encodedSnapshot) != SnapshotError::None) return false;
+        if (rosterHost()) notePublishedSnapshot(_sendTarget, snapshot);
+        if (!sendRecoveryMessage(static_cast<std::uint8_t>(RecoveryMessageType::Snapshot), encodedSnapshot)) {
             return false;
         }
         SnapshotDigestResult digest = computeSnapshotDigest(snapshot);
@@ -865,8 +1117,9 @@ bool NetworkLobby::sendRecovery(EventSequence lastApplied, const WorldSnapshot& 
             ProtocolEnvelope envelope;
             envelope.sessionId = _sessionId;
             envelope.sequence = _nextSendSequence++;
-            if (encodeGameEvent(event, envelope) != GameplayWireError::None
-                || !sendGameplayEnvelope(std::move(envelope))) {
+            if (encodeGameEvent(event, envelope) != GameplayWireError::None) return false;
+            if (rosterHost()) notePublishedEvent(_sendTarget, event.sequence);
+            if (!sendGameplayEnvelope(std::move(envelope))) {
                 return false;
             }
         }
@@ -874,7 +1127,21 @@ bool NetworkLobby::sendRecovery(EventSequence lastApplied, const WorldSnapshot& 
 
     std::vector<std::uint8_t> completeBody;
     appendUInt64(completeBody, _eventJournal.latestSequence().value);
-    return sendRecoveryMessage(static_cast<std::uint8_t>(RecoveryMessageType::Complete), completeBody);
+    bool sent = sendRecoveryMessage(static_cast<std::uint8_t>(RecoveryMessageType::Complete), completeBody);
+    if (sent && rosterHost() && isValid(_sendTarget))
+        _rosterPeers[_sendTarget.value - 1].checkpointRequired = false;
+    return sent;
+}
+
+bool NetworkLobby::sendRecovery(PlayerId playerId, EventSequence lastApplied, const WorldSnapshot& snapshot)
+{
+    if (!rosterHost()) return playerId == kGuestPlayerId && sendRecovery(lastApplied, snapshot);
+    if (!peerConnected(playerId)) return false;
+    PlayerId previousTarget = _sendTarget;
+    _sendTarget = playerId;
+    bool sent = sendRecovery(lastApplied, snapshot);
+    _sendTarget = previousTarget;
+    return sent;
 }
 
 std::optional<WorldSnapshot> NetworkLobby::takePeerSnapshot()
@@ -892,12 +1159,15 @@ bool NetworkLobby::sendAuthoritativeState(const WorldSnapshot& snapshot)
     if (_mode != NetworkLaunchMode::Host
         || _state != NetworkLobbyState::Ready
         || !_startRequested
-        || _transport == nullptr) {
+        || !hasSendTransport()) {
         return false;
     }
     std::vector<std::uint8_t> payload;
     if (encodeSnapshot(snapshot, payload) != SnapshotError::None) {
         return false;
+    }
+    if (rosterHost()) {
+        for (PlayerId peer : connectedPeerIds()) notePublishedSnapshot(peer, snapshot);
     }
     ProtocolEnvelope envelope;
     envelope.kind = MessageKind::Combat;
@@ -910,6 +1180,22 @@ bool NetworkLobby::sendAuthoritativeState(const WorldSnapshot& snapshot)
             snapshot.lastIncludedEvent, digest.digest);
     }
     return sendGameplayEnvelope(std::move(envelope));
+}
+
+void NetworkLobby::notePublishedSnapshot(PlayerId playerId, const WorldSnapshot& snapshot)
+{
+    if (!rosterHost() || playerId.value < 2 || sheet(playerId) == nullptr) return;
+    RosterPeer& peer = _rosterPeers[playerId.value - 1];
+    notePublishedEvent(playerId, snapshot.lastIncludedEvent);
+    peer.publishedEndingRevision = snapshot.phase == SessionPhase::Ending ? snapshot.phaseRevision : 0;
+    if (snapshot.story.active) peer.publishedStoryRevision = snapshot.story.revision;
+}
+
+void NetworkLobby::notePublishedEvent(PlayerId playerId, EventSequence sequence)
+{
+    if (!rosterHost() || playerId.value < 2 || sheet(playerId) == nullptr) return;
+    EventSequence& published = _rosterPeers[playerId.value - 1].publishedApplicationBoundary;
+    published.value = std::max(published.value, sequence.value);
 }
 
 std::optional<WorldSnapshot> NetworkLobby::takeAuthoritativeState()
@@ -956,7 +1242,23 @@ bool NetworkLobby::confirmSessionEndingApplied(std::uint32_t phaseRevision)
 
 std::uint32_t NetworkLobby::acknowledgedEndingPhaseRevision() const
 {
+    if (rosterHost()) {
+        std::uint32_t minimum = std::numeric_limits<std::uint32_t>::max();
+        // A disconnected reserved player still owes its terminal application
+        // proof. The runtime bounds how long it waits for recovery.
+        for (std::uint32_t id = 2; id <= kMaximumSessionPlayers; id++) {
+            if (sheet(PlayerId { id }) != nullptr)
+                minimum = std::min(minimum, acknowledgedEndingPhaseRevision(PlayerId { id }));
+        }
+        return minimum == std::numeric_limits<std::uint32_t>::max() ? 0 : minimum;
+    }
     return _acknowledgedEndingPhaseRevision;
+}
+
+std::uint32_t NetworkLobby::acknowledgedEndingPhaseRevision(PlayerId playerId) const
+{
+    auto found = _endingAcknowledgements.find(playerId);
+    return found == _endingAcknowledgements.end() ? 0 : found->second;
 }
 
 EventSequence NetworkLobby::latestAuthoritativeEvent() const
@@ -984,6 +1286,9 @@ void NetworkLobby::abortSnapshotCapacity()
 {
     if (_mode != NetworkLaunchMode::Host) return;
     if (_transport != nullptr) _transport->close();
+    if (rosterHost()) {
+        for (PlayerId peer : connectedPeerIds()) closeRosterPeer(peer, NetworkLobbyError::SnapshotCapacityExceeded);
+    }
     _peerCommands.clear();
     _recoveryRequests.clear();
     _recovering = false;
@@ -992,6 +1297,16 @@ void NetworkLobby::abortSnapshotCapacity()
 
 bool NetworkLobby::reattachTransport(std::unique_ptr<Transport> transport)
 {
+    if (rosterHost()) {
+        PlayerId missing;
+        for (std::uint32_t id = 2; id <= kMaximumSessionPlayers; id++) {
+            if (sheet(PlayerId { id }) != nullptr && !peerConnected(PlayerId { id })) {
+                if (isValid(missing)) return false;
+                missing = PlayerId { id };
+            }
+        }
+        return isValid(missing) && reattachPeerTransport(NetworkPeerStream { missing, std::move(transport) });
+    }
     if (_state != NetworkLobbyState::Disconnected
         || transport == nullptr
         || !transport->isConnected()) {
@@ -1024,14 +1339,47 @@ bool NetworkLobby::reattachTransport(std::unique_ptr<Transport> transport)
     return true;
 }
 
+bool NetworkLobby::reattachPeerTransport(NetworkPeerStream peer)
+{
+    if (!rosterHost()) return peer.playerId == kHostPlayerId && reattachTransport(std::move(peer.transport));
+    if (_state != NetworkLobbyState::Ready || peer.playerId.value < 2
+        || sheet(peer.playerId) == nullptr || peerConnected(peer.playerId)
+        || peer.transport == nullptr || !peer.transport->isConnected()
+        || peer.nextSendSequence < 2 || peer.nextReceiveSequence < 2
+        || peer.nextSendSequence == std::numeric_limits<std::uint64_t>::max()
+        || peer.nextReceiveSequence == std::numeric_limits<std::uint64_t>::max()) return false;
+    RosterPeer& slot = _rosterPeers[peer.playerId.value - 1];
+    slot.transport = std::move(peer.transport);
+    slot.nextSend = peer.nextSendSequence;
+    slot.nextReceive = peer.nextReceiveSequence;
+    slot.error = NetworkLobbyError::None;
+    slot.checkpointRequired = true;
+    slot.publishedApplicationBoundary = acknowledgedEvent(peer.playerId);
+    return true;
+}
+
 bool NetworkLobby::queueRecovery(EventSequence lastApplied)
+{
+    return queueRecovery(kGuestPlayerId, lastApplied);
+}
+
+bool NetworkLobby::queueRecovery(PlayerId playerId, EventSequence lastApplied)
 {
     if (_mode != NetworkLaunchMode::Host
         || _state != NetworkLobbyState::Ready
         || _eventJournal.replayAfter(lastApplied).status == EventReplayStatus::InvalidFutureSequence) {
         return false;
     }
-    _recoveryRequests.push_back(lastApplied);
+    if (rosterHost() && !peerConnected(playerId)) return false;
+    if (rosterHost()) {
+        for (auto& request : _recoveryRequests) {
+            if (request.playerId == playerId) {
+                request.lastApplied.value = std::min(request.lastApplied.value, lastApplied.value);
+                return true;
+            }
+        }
+    }
+    _recoveryRequests.push_back({ playerId, lastApplied });
     return true;
 }
 
@@ -1052,7 +1400,7 @@ EventSequence NetworkLobby::acknowledgedEvent(PlayerId playerId) const
 CharacterLobbyError NetworkLobby::submitLocalSheet(const CharacterCreationSheet& sheet)
 {
     CharacterLobbyError error = validateCharacterSheet(sheet);
-    PlayerId expectedPlayer = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
+    PlayerId expectedPlayer = _localPlayerId;
     if (_state != NetworkLobbyState::Waiting) {
         error = CharacterLobbyError::WrongPhase;
     } else if (sheet.playerId != expectedPlayer) {
@@ -1088,12 +1436,12 @@ CharacterLobbyError NetworkLobby::submitLocalSheet(const CharacterCreationSheet&
 bool NetworkLobby::sendChatMessage(const std::string& text)
 {
     if ((_state != NetworkLobbyState::Waiting && _state != NetworkLobbyState::Ready)
-        || _transport == nullptr
+        || !hasSendTransport()
         || !isValidChatText(text)) {
         return false;
     }
 
-    PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
+    PlayerId playerId = _localPlayerId;
     std::vector<std::uint8_t> body;
     body.reserve(kChatHeaderSize + text.size());
     appendUInt32(body, playerId.value);
@@ -1130,6 +1478,10 @@ bool NetworkLobby::requestStart()
 
 void NetworkLobby::poll()
 {
+    if (rosterHost()) {
+        pollRosterPeers();
+        return;
+    }
     if (_transport == nullptr) {
         return;
     }
@@ -1160,9 +1512,34 @@ void NetworkLobby::poll()
     }
 }
 
+void NetworkLobby::pollRosterPeers()
+{
+    if (_state != NetworkLobbyState::Ready) return;
+    for (std::size_t index = 1; index < _rosterPeers.size(); index++) {
+        RosterPeer& peer = _rosterPeers[index];
+        if (peer.transport == nullptr) continue;
+        PlayerId playerId { static_cast<std::uint32_t>(index + 1) };
+        for (int packetCount = 0; packetCount < 16; packetCount++) {
+            auto packet = peer.transport->receive();
+            if (!packet.has_value()) {
+                if (!peer.transport->isConnected()) closeRosterPeer(playerId, NetworkLobbyError::Disconnected);
+                break;
+            }
+            _incomingPlayer = playerId;
+            _nextReceiveSequence = peer.nextReceive;
+            handlePacket(*packet);
+            peer.nextReceive = _nextReceiveSequence;
+            _incomingPlayer = {};
+            if (peer.transport == nullptr || _state != NetworkLobbyState::Ready) break;
+        }
+        if (_state != NetworkLobbyState::Ready) return;
+    }
+}
+
 bool NetworkLobby::disconnectForReconnect()
 {
-    if (_state != NetworkLobbyState::Ready || !_startRequested || _transport == nullptr) {
+    if (rosterHost()) return false;
+    if (_state != NetworkLobbyState::Ready || !_startRequested || !hasSendTransport()) {
         return false;
     }
     markDisconnected();
@@ -1175,6 +1552,16 @@ void NetworkLobby::stop()
         _transport->close();
         _transport.reset();
     }
+    for (RosterPeer& peer : _rosterPeers) {
+        if (peer.transport != nullptr) peer.transport->close();
+        peer = {};
+    }
+    _roster = false;
+    _localPlayerId = {};
+    _incomingPlayer = {};
+    _sendTarget = {};
+    _rosterSheets = {};
+    _playerActors = {};
     _startRequested = false;
     _pendingCommands.clear();
     _recoveryRequests.clear();
@@ -1231,9 +1618,21 @@ std::uint64_t NetworkLobby::nextSendSequence() const
     return _nextSendSequence;
 }
 
+std::uint64_t NetworkLobby::nextSendSequence(PlayerId playerId) const
+{
+    return rosterHost() && playerId.value >= 2 && sheet(playerId) != nullptr
+        ? _rosterPeers[playerId.value - 1].nextSend : _nextSendSequence;
+}
+
 std::uint64_t NetworkLobby::nextReceiveSequence() const
 {
     return _nextReceiveSequence;
+}
+
+std::uint64_t NetworkLobby::nextReceiveSequence(PlayerId playerId) const
+{
+    return rosterHost() && playerId.value >= 2 && sheet(playerId) != nullptr
+        ? _rosterPeers[playerId.value - 1].nextReceive : _nextReceiveSequence;
 }
 
 const ProtocolDiagnostics& NetworkLobby::diagnostics() const
@@ -1249,6 +1648,16 @@ std::unique_ptr<Transport> NetworkLobby::takeTransport()
     return std::move(_transport);
 }
 
+std::optional<NetworkPeerStream> NetworkLobby::takePeerStream(PlayerId playerId)
+{
+    if (_state != NetworkLobbyState::Ready || !peerConnected(playerId)) return std::nullopt;
+    if (rosterHost()) {
+        RosterPeer& peer = _rosterPeers[playerId.value - 1];
+        return NetworkPeerStream { playerId, std::move(peer.transport), peer.nextSend, peer.nextReceive };
+    }
+    return NetworkPeerStream { playerId, std::move(_transport), _nextSendSequence, _nextReceiveSequence };
+}
+
 bool NetworkLobby::sendMessage(MessageType type, const std::vector<std::uint8_t>& body)
 {
     ProtocolEnvelope envelope;
@@ -1259,6 +1668,8 @@ bool NetworkLobby::sendMessage(MessageType type, const std::vector<std::uint8_t>
     envelope.payload.push_back(static_cast<std::uint8_t>(type));
     envelope.payload.push_back(0);
     envelope.payload.insert(envelope.payload.end(), body.begin(), body.end());
+
+    if (_roster) return sendGameplayEnvelope(std::move(envelope));
 
     Packet packet;
     if (encodeEnvelope(envelope, packet) != ProtocolError::None) {
@@ -1322,33 +1733,57 @@ void NetworkLobby::handlePacket(const Packet& packet)
                 fail(NetworkLobbyError::UnexpectedMessage);
                 return;
             }
-            _recoveryRequests.push_back(EventSequence { readUInt64(body, 0) });
+            EventSequence lastApplied { readUInt64(body, 0) };
+            if (rosterHost() && !queueRecovery(incomingPlayerId(), lastApplied)) {
+                fail(NetworkLobbyError::ProtocolError);
+            } else if (!rosterHost()) {
+                _recoveryRequests.push_back({ kGuestPlayerId, lastApplied });
+            }
             return;
         }
         if (type == RecoveryMessageType::Applied) {
             if (_mode != NetworkLaunchMode::Host || body.size() != 12
-                || readUInt32(body, 0) != kGuestPlayerId.value) {
+                || readUInt32(body, 0) != incomingPlayerId().value) {
                 fail(NetworkLobbyError::UnexpectedMessage);
                 return;
             }
             EventSequence applied { readUInt64(body, 4) };
-            EventSequence previous = acknowledgedEvent(kGuestPlayerId);
+            PlayerId sender = incomingPlayerId();
+            EventSequence previous = acknowledgedEvent(sender);
             if (applied.value > _eventJournal.latestSequence().value
+                || (rosterHost() && applied.value > _rosterPeers[sender.value - 1].publishedApplicationBoundary.value)
                 || applied.value < previous.value) {
                 fail(NetworkLobbyError::ProtocolError);
                 return;
             }
-            _acknowledgedEvents[kGuestPlayerId] = applied;
+            _acknowledgedEvents[sender] = applied;
             return;
         }
         if (type == RecoveryMessageType::StoryCompleted) {
-            if (_mode != NetworkLaunchMode::Host || body.size() != 12 || !_peerSheet.has_value()
-                || readUInt32(body, 0) != _peerSheet->playerId.value || readUInt64(body, 4) == 0
-                || _storyCompletions.size() >= kMaxSnapshotActors) {
+            if (_mode != NetworkLaunchMode::Host || body.size() != 12 || sheet(incomingPlayerId()) == nullptr
+                || readUInt32(body, 0) != incomingPlayerId().value || readUInt64(body, 4) == 0
+                || (!_roster && _storyCompletions.size() >= kMaxSnapshotActors)) {
                 fail(NetworkLobbyError::UnexpectedMessage);
                 return;
             }
-            _storyCompletions.push_back({ PlayerId { readUInt32(body, 0) }, readUInt64(body, 4) });
+            PlayerId sender = incomingPlayerId();
+            std::uint64_t revision = readUInt64(body, 4);
+            if (rosterHost()) {
+                RosterPeer& peer = _rosterPeers[sender.value - 1];
+                if (revision != peer.publishedStoryRevision) {
+                    fail(NetworkLobbyError::ProtocolError);
+                    return;
+                }
+                if (revision == peer.acknowledgedStoryRevision) return;
+                if (std::count_if(_storyCompletions.begin(), _storyCompletions.end(),
+                        [sender](const auto& completed) { return completed.playerId == sender; })
+                        >= static_cast<std::ptrdiff_t>(kMaxQueuedStoryCompletionsPerPeer)) {
+                    fail(NetworkLobbyError::UnexpectedMessage);
+                    return;
+                }
+                peer.acknowledgedStoryRevision = revision;
+            }
+            _storyCompletions.push_back({ sender, revision });
             return;
         }
         if (type == RecoveryMessageType::EndingApplied) {
@@ -1358,11 +1793,14 @@ void NetworkLobby::handlePacket(const Packet& packet)
             }
             std::uint32_t phaseRevision = readUInt32(body, 0);
             if (phaseRevision == 0
-                || phaseRevision < _acknowledgedEndingPhaseRevision) {
+                || (rosterHost() && phaseRevision != _rosterPeers[incomingPlayerId().value - 1].publishedEndingRevision)
+                || phaseRevision < (_roster ? acknowledgedEndingPhaseRevision(incomingPlayerId())
+                                           : _acknowledgedEndingPhaseRevision)) {
                 fail(NetworkLobbyError::ProtocolError);
                 return;
             }
             _acknowledgedEndingPhaseRevision = phaseRevision;
+            _endingAcknowledgements[incomingPlayerId()] = phaseRevision;
             return;
         }
         if (type == RecoveryMessageType::Snapshot) {
@@ -1445,8 +1883,14 @@ void NetworkLobby::handlePacket(const Packet& packet)
             || _state != NetworkLobbyState::Ready
             || !_startRequested
             || !command
-            || command.command.playerId != kGuestPlayerId
-            || command.command.actorId != EntityId { kGuestPlayerId.value }) {
+            || command.command.playerId != incomingPlayerId()
+            || command.command.actorId != playerActorId(incomingPlayerId())) {
+            fail(NetworkLobbyError::UnexpectedMessage);
+            return;
+        }
+        if (rosterHost() && std::count_if(_peerCommands.begin(), _peerCommands.end(),
+                [&](const GameCommand& queued) { return queued.playerId == incomingPlayerId(); })
+                >= static_cast<std::ptrdiff_t>(kMaxPendingGameplayCommands)) {
             fail(NetworkLobbyError::UnexpectedMessage);
             return;
         }
@@ -1478,8 +1922,10 @@ void NetworkLobby::handlePacket(const Packet& packet)
             || !_startRequested
             || !event
             || !isSupportedLiveEvent(event.event.payload)
-            || (actorId != EntityId { kHostPlayerId.value }
-                && actorId != EntityId { kGuestPlayerId.value })) {
+            || !isValid(actorId)
+            || (_roster
+                    ? std::find(_playerActors.begin(), _playerActors.end(), actorId) == _playerActors.end()
+                    : (actorId != EntityId { kHostPlayerId.value } && actorId != EntityId { kGuestPlayerId.value }))) {
             fail(NetworkLobbyError::UnexpectedMessage);
             return;
         }
@@ -1503,16 +1949,26 @@ void NetworkLobby::handlePacket(const Packet& packet)
         return;
     }
 
+    bool queuedRosterChat = rosterHost() && decoded.envelope.kind == MessageKind::Lobby
+        && decoded.envelope.payload.size() >= kLobbyHeaderSize
+        && readUInt16(decoded.envelope.payload, 0) == kRosterNetworkLobbyVersion
+        && decoded.envelope.payload[2] == static_cast<std::uint8_t>(MessageType::Chat)
+        && decoded.envelope.payload[3] == std::count_if(_rosterSheets.begin(), _rosterSheets.end(),
+            [](const auto& sheet) { return sheet.has_value(); });
     if (decoded.envelope.kind != MessageKind::Lobby
         || decoded.envelope.payload.size() < kLobbyHeaderSize
-        || readUInt16(decoded.envelope.payload, 0) != kNetworkLobbyVersion
-        || decoded.envelope.payload[3] != 0) {
+        || (!queuedRosterChat && (readUInt16(decoded.envelope.payload, 0) != kNetworkLobbyVersion
+            || decoded.envelope.payload[3] != 0))) {
         fail(NetworkLobbyError::ProtocolError);
         return;
     }
 
     MessageType type = static_cast<MessageType>(decoded.envelope.payload[2]);
     std::vector<std::uint8_t> body(decoded.envelope.payload.begin() + kLobbyHeaderSize, decoded.envelope.payload.end());
+    if (_roster && type != MessageType::Chat) {
+        fail(NetworkLobbyError::UnexpectedMessage);
+        return;
+    }
     switch (type) {
     case MessageType::CharacterSheet:
         handleCharacterSheet(body);
@@ -1554,9 +2010,10 @@ void NetworkLobby::handlePacket(const Packet& packet)
             return;
         }
         PlayerId sender { readUInt32(body, 0) };
-        PlayerId expectedSender = _mode == NetworkLaunchMode::Host ? kGuestPlayerId : kHostPlayerId;
+        PlayerId expectedSender = incomingPlayerId();
         std::size_t textLength = readUInt16(body, 4);
-        if (sender != expectedSender || body.size() != kChatHeaderSize + textLength) {
+        if ((_roster && _mode == NetworkLaunchMode::Join ? sheet(sender) == nullptr : sender != expectedSender)
+            || body.size() != kChatHeaderSize + textLength) {
             fail(NetworkLobbyError::UnexpectedMessage);
             return;
         }
@@ -1569,6 +2026,7 @@ void NetworkLobby::handlePacket(const Packet& packet)
             _chatMessages.pop_front();
         }
         _chatMessages.push_back(LobbyChatMessage { sender, std::move(text) });
+        if (rosterHost()) sendMessage(MessageType::Chat, body);
         return;
     }
     }
@@ -1644,6 +2102,10 @@ void NetworkLobby::markDisconnected()
 
 void NetworkLobby::fail(NetworkLobbyError error)
 {
+    if (rosterHost() && isValid(_incomingPlayer)) {
+        closeRosterPeer(_incomingPlayer, error);
+        return;
+    }
     _error = error;
     _state = NetworkLobbyState::Failed;
 }

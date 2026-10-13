@@ -113,6 +113,10 @@ enum class SavedPlayerSlotResolution {
 
 std::uint64_t updateMultiplayerSaveDigest(std::uint64_t digest, const void* data, std::size_t size);
 MultiplayerSaveError validateMultiplayerSave(const MultiplayerSaveSidecar& sidecar);
+// Native host saves use consecutive slots 1..playerCount and one object tree
+// for each remote player. Version 8 already stores a blob per player.
+MultiplayerSaveError validateNativeMultiplayerSave(const MultiplayerSaveSidecar& sidecar,
+    std::size_t playerCount);
 MultiplayerSaveError captureMultiplayerSave(const PlayerCharacterStateStore& players,
     std::uint64_t generation,
     std::uint64_t saveDatDigest,

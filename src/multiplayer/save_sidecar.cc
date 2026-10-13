@@ -570,6 +570,21 @@ MultiplayerSaveError validateMultiplayerSave(const MultiplayerSaveSidecar& sidec
     return MultiplayerSaveError::None;
 }
 
+MultiplayerSaveError validateNativeMultiplayerSave(const MultiplayerSaveSidecar& sidecar,
+    std::size_t playerCount)
+{
+    MultiplayerSaveError error = validateMultiplayerSave(sidecar);
+    if (error != MultiplayerSaveError::None) return error;
+    if (playerCount < 2 || playerCount > kMaximumSessionPlayers
+        || sidecar.players.size() != playerCount) return MultiplayerSaveError::InvalidPlayerCount;
+    for (std::size_t index = 0; index < playerCount; index++) {
+        const SavedPlayerCharacter& player = sidecar.players[index];
+        if (player.playerId.value != index + 1) return MultiplayerSaveError::InvalidPlayerId;
+        if (index != 0 && player.objectData.empty()) return MultiplayerSaveError::InvalidPlayerObjectData;
+    }
+    return MultiplayerSaveError::None;
+}
+
 MultiplayerSaveError captureMultiplayerSave(const PlayerCharacterStateStore& players,
     std::uint64_t generation,
     std::uint64_t saveDatDigest,

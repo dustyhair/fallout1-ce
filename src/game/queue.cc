@@ -275,6 +275,9 @@ int queue_load(DB_FILE* stream)
         }
         if (node->savedOwnerId != -2) {
             for (Object* root = obj_find_first(); root != nullptr; root = obj_find_next()) {
+                // Anonymous cursor/light objects are not serialized owners.
+                // They can reuse a remote ID before its saved tree is adopted.
+                if (root->pid == -1) continue;
                 node->owner = inven_find_id(root, node->savedOwnerId);
                 if (node->owner != nullptr) break;
             }
