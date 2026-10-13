@@ -30,6 +30,7 @@
 #include "multiplayer/network_bootstrap.h"
 #include "multiplayer/network_lobby.h"
 #include "multiplayer/player_character_state.h"
+#include "multiplayer/player_transition_placement.h"
 #include "multiplayer/protocol.h"
 #include "multiplayer/protocol_diagnostics.h"
 #include "multiplayer/save_sidecar.h"
@@ -1840,7 +1841,9 @@ void testGameplayWireFormat()
         GameEvent { EventSequence { 16 }, CommandSequence { 9 }, SharedModalStateChangedEvent { EntityId { 20 }, SharedModalKind::Dialogue, true, SessionPhase::Dialogue, 4 } },
         GameEvent { EventSequence { 17 }, CommandSequence { 10 }, SkillUseStartedEvent { EntityId { 20 }, EntityId { 40 }, ExplorationSkill::Traps } },
         GameEvent { EventSequence { 18 }, CommandSequence { 11 }, ItemUseStartedEvent { EntityId { 20 }, EntityId { 43 }, EntityId { 40 } } },
-        GameEvent { EventSequence { 19 }, CommandSequence { 12 }, ElevatorTransitionedEvent { EntityId { 20 }, 8, 6, 14105, 0, 3, 22504, 1, 2, 5 } },
+        GameEvent { EventSequence { 19 }, CommandSequence { 12 }, ElevatorTransitionedEvent { EntityId { 20 }, 8, 6,
+            { PlayerTransitionPlacement { kHostPlayerId, EntityId { 10 }, 14105, 0, 3 },
+                PlayerTransitionPlacement { kGuestPlayerId, EntityId { 20 }, 22504, 1, 2 } }, 5 } },
         GameEvent { EventSequence { 20 }, CommandSequence { 13 }, ExitGridTransitionedEvent {
             EntityId { 20 },
             EntityId { 46 },
@@ -2091,14 +2094,86 @@ void testGameplayWireFormat()
             && elevatorEvent->actorId == EntityId { 20 }
             && elevatorEvent->elevatorType == 8
             && elevatorEvent->map == 6
-            && elevatorEvent->hostTile == 14105
-            && elevatorEvent->hostElevation == 0
-            && elevatorEvent->hostRotation == 3
-            && elevatorEvent->guestTile == 22504
-            && elevatorEvent->guestElevation == 1
-            && elevatorEvent->guestRotation == 2
+            && elevatorEvent->placements.size() == 2
+            && elevatorEvent->placements[0].playerId == kHostPlayerId
+            && elevatorEvent->placements[1].playerId == kGuestPlayerId
+            && elevatorEvent->placements[0].tile == 14105
+            && elevatorEvent->placements[0].elevation == 0
+            && elevatorEvent->placements[0].rotation == 3
+            && elevatorEvent->placements[1].tile == 22504
+            && elevatorEvent->placements[1].elevation == 1
+            && elevatorEvent->placements[1].rotation == 2
             && elevatorEvent->phaseRevision == 5,
         "elevator event round trips each actor's independent authoritative placement state");
+
+    GameEvent fourPlayerElevator = events[12];
+    auto& fourPlacements = std::get<ElevatorTransitionedEvent>(fourPlayerElevator.payload).placements;
+    fourPlacements.push_back(PlayerTransitionPlacement { PlayerId { 3 }, EntityId { 30 }, 22505, 1, 4 });
+    fourPlacements.push_back(PlayerTransitionPlacement { PlayerId { 4 }, EntityId { 40 }, 22506, 1, 5 });
+    expect(encodeGameEvent(fourPlayerElevator, elevatorEventEnvelope) == GameplayWireError::None,
+        "elevator event encodes four canonically ordered players, including a player left on another floor");
+    GameEventDecodeResult decodedFourPlayerElevator = decodeGameEvent(elevatorEventEnvelope);
+    const auto* fourPlayerEvent = decodedFourPlayerElevator
+        ? std::get_if<ElevatorTransitionedEvent>(&decodedFourPlayerElevator.event.payload) : nullptr;
+    expect(fourPlayerEvent != nullptr && fourPlayerEvent->placements.size() == 4
+            && fourPlayerEvent->placements[0].playerId == kHostPlayerId
+            && fourPlayerEvent->placements[0].elevation == 0
+            && fourPlayerEvent->placements[2].playerId == PlayerId { 3 }
+            && fourPlayerEvent->placements[2].actorId == EntityId { 30 }
+            && fourPlayerEvent->placements[2].tile == 22505
+            && fourPlayerEvent->placements[2].elevation == 1
+            && fourPlayerEvent->placements[3].playerId == PlayerId { 4 }
+            && fourPlayerEvent->placements[3].actorId == EntityId { 40 }
+            && fourPlayerEvent->placements[3].rotation == 5,
+        "elevator event preserves all four player identities and independent placements");
+    ProtocolEnvelope canonicalElevatorEnvelope = elevatorEventEnvelope;
+    auto expectInvalidElevator = [&](GameEvent malformed, const std::string& message) {
+        expect(encodeGameEvent(malformed, elevatorEventEnvelope) == GameplayWireError::InvalidMove, message);
+    };
+    GameEvent malformedElevator = fourPlayerElevator;
+    auto& malformedPlacements = std::get<ElevatorTransitionedEvent>(malformedElevator.payload).placements;
+    std::swap(malformedPlacements[2], malformedPlacements[3]);
+    expectInvalidElevator(malformedElevator, "elevator encoder rejects noncanonical player ordering");
+    malformedElevator = fourPlayerElevator;
+    std::get<ElevatorTransitionedEvent>(malformedElevator.payload).placements[2].playerId = kGuestPlayerId;
+    expectInvalidElevator(malformedElevator, "elevator encoder rejects duplicate player IDs");
+    malformedElevator = fourPlayerElevator;
+    std::get<ElevatorTransitionedEvent>(malformedElevator.payload).placements[2].actorId = EntityId { 20 };
+    expectInvalidElevator(malformedElevator, "elevator encoder rejects duplicate actor IDs");
+    malformedElevator = fourPlayerElevator;
+    std::get<ElevatorTransitionedEvent>(malformedElevator.payload).placements[2].tile = 22504;
+    expectInvalidElevator(malformedElevator, "elevator encoder rejects actors sharing a tile on the same floor");
+    malformedElevator = fourPlayerElevator;
+    std::get<ElevatorTransitionedEvent>(malformedElevator.payload).actorId = EntityId { 99 };
+    expectInvalidElevator(malformedElevator, "elevator encoder requires the acting actor in the placement roster");
+    malformedElevator = fourPlayerElevator;
+    std::get<ElevatorTransitionedEvent>(malformedElevator.payload).placements.clear();
+    expectInvalidElevator(malformedElevator, "elevator encoder rejects empty placement rosters");
+    malformedElevator = fourPlayerElevator;
+    std::get<ElevatorTransitionedEvent>(malformedElevator.payload).placements[3].tile = HEX_GRID_SIZE;
+    expectInvalidElevator(malformedElevator, "elevator encoder rejects out-of-map placement tiles");
+    malformedElevator = fourPlayerElevator;
+    std::get<ElevatorTransitionedEvent>(malformedElevator.payload).placements[3].elevation = 3;
+    expectInvalidElevator(malformedElevator, "elevator encoder rejects invalid placement floors");
+    ProtocolEnvelope malformedElevatorEnvelope = canonicalElevatorEnvelope;
+    malformedElevatorEnvelope.payload[36] = 0xFF;
+    expect(decodeGameEvent(malformedElevatorEnvelope).error == GameplayWireError::InvalidLength,
+        "elevator decoder rejects an oversized placement count before allocation");
+    malformedElevatorEnvelope = canonicalElevatorEnvelope;
+    malformedElevatorEnvelope.payload.pop_back();
+    expect(decodeGameEvent(malformedElevatorEnvelope).error == GameplayWireError::InvalidLength,
+        "elevator decoder rejects truncated placement records");
+    malformedElevatorEnvelope = canonicalElevatorEnvelope;
+    // Player IDs are at offsets 40, 60, 80, and 100 after the v48 event header.
+    malformedElevatorEnvelope.payload[83] = 4;
+    malformedElevatorEnvelope.payload[103] = 3;
+    expect(decodeGameEvent(malformedElevatorEnvelope).error == GameplayWireError::InvalidMove,
+        "elevator decoder rejects noncanonical placements received over the wire");
+    malformedElevatorEnvelope = canonicalElevatorEnvelope;
+    malformedElevatorEnvelope.payload[1] = static_cast<std::uint8_t>(kGameplayWireVersion - 1);
+    expect(decodeGameEvent(malformedElevatorEnvelope).error == GameplayWireError::UnsupportedVersion,
+        "previous gameplay version cannot reinterpret the four-player elevator payload");
+
 
     ProtocolEnvelope exitGridEventEnvelope = gameplayEnvelope(50);
     expect(encodeGameEvent(events[13], exitGridEventEnvelope) == GameplayWireError::None,
@@ -4055,7 +4130,9 @@ public:
         lastActor = actor;
         lastElevator = command;
         recordContext();
-        return ElevatorExecution { nextStatus, 6, 14105, 0, 3, 22504, 1, 2, 5 };
+        return ElevatorExecution { nextStatus, 6,
+            { PlayerTransitionPlacement { kHostPlayerId, EntityId { 1 }, 14105, 0, 3 },
+                PlayerTransitionPlacement { kGuestPlayerId, EntityId { 2 }, 22504, 1, 2 } }, 5 };
     }
 
     ExitGridExecution useExitGrid(Object* actor, Object* target, const ExitGridCommand& command) override
@@ -4305,6 +4382,119 @@ public:
     SharedModalKind activeModalKind = SharedModalKind::Dialogue;
     std::unordered_set<Object*> reservedPickupTargets;
 };
+
+void testFourPlayerElevatorAuthority()
+{
+    TestObject host, guest, third, fourth;
+    LocalSession session;
+    expect(session.start({ { kHostPlayerId, asGameObject(host) },
+               { kGuestPlayerId, asGameObject(guest) },
+               { PlayerId { 3 }, asGameObject(third) },
+               { PlayerId { 4 }, asGameObject(fourth) } }) == LocalSessionError::None,
+        "four-player elevator session starts with distinct actor bindings");
+    for (PlayerId playerId : session.players().playerIds()) {
+        expect(session.submitCharacterSheet(sampleCharacterSheet(playerId,
+                   "Player " + std::to_string(playerId.value))) == CharacterLobbyError::None,
+            "each elevator rider submits a character sheet");
+    }
+    expect(session.transitionTo(SessionPhase::Loading) == LocalSessionError::None
+            && session.transitionTo(SessionPhase::Exploration) == LocalSessionError::None,
+        "four-player elevator session enters exploration");
+    std::vector<std::pair<PlayerId, EntityId>> bindings;
+    std::vector<PlayerTransitionPlacement> placements;
+    for (PlayerId playerId : session.players().playerIds()) {
+        bindings.emplace_back(playerId, session.playerActorId(playerId));
+        placements.push_back(PlayerTransitionPlacement { playerId, session.playerActorId(playerId),
+            static_cast<std::int32_t>(22000 + playerId.value), playerId == kHostPlayerId ? 0 : 1, 3 });
+    }
+    expect(playerTransitionPlacementsMatchRoster(placements, bindings),
+        "native placement validator accepts four complete canonical player actor bindings");
+    auto invalidPlacements = placements;
+    invalidPlacements[3].playerId = PlayerId { 5 };
+    expect(!playerTransitionPlacementsMatchRoster(invalidPlacements, bindings),
+        "native placement validator rejects unknown players before engine mutation");
+    invalidPlacements = placements;
+    invalidPlacements[3].actorId = session.playerActorId(PlayerId { 3 });
+    expect(!playerTransitionPlacementsMatchRoster(invalidPlacements, bindings),
+        "native placement validator rejects a player bound to someone else's actor");
+    invalidPlacements = placements;
+    std::swap(invalidPlacements[2], invalidPlacements[3]);
+    expect(!playerTransitionPlacementsMatchRoster(invalidPlacements, bindings),
+        "native placement validator rejects noncanonical event order");
+    invalidPlacements = placements;
+    invalidPlacements.pop_back();
+    expect(!playerTransitionPlacementsMatchRoster(invalidPlacements, bindings),
+        "native placement validator rejects an omitted player even when acting player is present");
+    invalidPlacements = placements;
+    invalidPlacements[3].tile = HEX_GRID_SIZE;
+    expect(!playerTransitionPlacementsMatchRoster(invalidPlacements, bindings),
+        "native placement validator rejects out-of-map tiles");
+    invalidPlacements = placements;
+    invalidPlacements[3].tile = invalidPlacements[2].tile;
+    expect(!playerTransitionPlacementsMatchRoster(invalidPlacements, bindings),
+        "native placement validator rejects overlapping actors on the same floor");
+    invalidPlacements[3].elevation = 2;
+    expect(playerTransitionPlacementsMatchRoster(invalidPlacements, bindings),
+        "native placement validator permits the same tile index on distinct elevator floors");
+    class FourPlayerElevatorExecutor : public RecordingCommandExecutor {
+    public:
+        LocalSession* session = nullptr;
+        ElevatorExecution useElevator(Object* actor, const ElevatorCommand&) override
+        {
+            elevatorCalls++;
+            lastActor = actor;
+            lastActingPlayerId = actingPlayerState() != nullptr ? actingPlayerState()->id : PlayerId {};
+            ElevatorExecution result;
+            result.status = CommandExecutionStatus::Applied;
+            result.map = 6;
+            result.phaseRevision = session->phaseRevision();
+            for (PlayerId playerId : session->players().playerIds()) {
+                result.placements.push_back(PlayerTransitionPlacement {
+                    playerId, session->playerActorId(playerId),
+                    static_cast<std::int32_t>(22000 + playerId.value),
+                    playerId == kHostPlayerId ? 0 : 1, 3,
+                });
+            }
+            return result;
+        }
+    } executor;
+    executor.session = &session;
+    CommandProcessor processor;
+    GameCommand command { CommandSequence { 1 }, PlayerId { 4 },
+        session.playerActorId(PlayerId { 4 }), SessionPhase::Exploration,
+        session.phaseRevision(), ElevatorCommand { 8, 1 } };
+    ProtocolEnvelope commandEnvelope = gameplayEnvelope(62);
+    expect(encodeGameCommand(command, commandEnvelope) == GameplayWireError::None
+            && decodeGameCommand(commandEnvelope)
+            && decodeGameCommand(commandEnvelope).command.playerId == PlayerId { 4 },
+        "player four's elevator command retains its authenticated identity over transport");
+    auto result = processor.process(command, session, executor);
+    const auto* elevator = result.event.has_value()
+        ? std::get_if<ElevatorTransitionedEvent>(&result.event->payload) : nullptr;
+    expect(result.result.status == CommandStatus::Accepted
+            && executor.elevatorCalls == 1
+            && executor.lastActor == asGameObject(fourth)
+            && executor.lastActingPlayerId == PlayerId { 4 }
+            && elevator != nullptr && elevator->placements.size() == 4
+            && elevator->actorId == session.playerActorId(PlayerId { 4 })
+            && elevator->placements[0].elevation == 0
+            && elevator->placements[3].playerId == PlayerId { 4 }
+            && elevator->placements[3].actorId == session.playerActorId(PlayerId { 4 }),
+        "host elevator execution uses player four's context and preserves all player placements");
+    ProtocolEnvelope envelope = gameplayEnvelope(63);
+    expect(result.event.has_value()
+            && encodeGameEvent(*result.event, envelope) == GameplayWireError::None
+            && decodeGameEvent(envelope),
+        "four-player authoritative elevator result survives transport");
+    auto replay = processor.process(command, session, executor);
+    expect(replay.replayed && executor.elevatorCalls == 1,
+        "player four's elevator retransmission cannot run native rules twice");
+    command.sequence.value = 2;
+    command.actorId = session.playerActorId(PlayerId { 3 });
+    expect(processor.process(command, session, executor).result.rejection == CommandRejection::NotOwner
+            && executor.elevatorCalls == 1,
+        "player four cannot submit an elevator command for player three's actor");
+}
 
 void testPendingCommandsAcrossTlsReconnect()
 {
@@ -5311,10 +5501,13 @@ void testAuthoritativeCommandProcessing()
             && elevatorEvent->actorId == session.playerActorId(kGuestPlayerId)
             && elevatorEvent->elevatorType == 8
             && elevatorEvent->map == 6
-            && elevatorEvent->hostTile == 14105
-            && elevatorEvent->hostElevation == 0
-            && elevatorEvent->guestTile == 22504
-            && elevatorEvent->guestElevation == 1
+            && elevatorEvent->placements.size() == 2
+            && elevatorEvent->placements[0].playerId == kHostPlayerId
+            && elevatorEvent->placements[1].playerId == kGuestPlayerId
+            && elevatorEvent->placements[0].tile == 14105
+            && elevatorEvent->placements[0].elevation == 0
+            && elevatorEvent->placements[1].tile == 22504
+            && elevatorEvent->placements[1].elevation == 1
             && elevatorEvent->phaseRevision == 5,
         "host executes a validated elevator command and emits independent exact player placement state");
     useElevator.sequence.value = 2;
@@ -6670,6 +6863,7 @@ int main()
     fallout::multiplayer::testCombatActionCommandsAndReplication();
     fallout::multiplayer::testCombatSneakCommands();
     fallout::multiplayer::testAuthoritativeCommandProcessing();
+    fallout::multiplayer::testFourPlayerElevatorAuthority();
     fallout::multiplayer::testSnapshotRoundTripAndRecovery();
     fallout::multiplayer::testNetworkSessionRecoveryPrimitives();
 

@@ -1,5 +1,10 @@
 # Player-count expansion audit
 
+Four-player development now has a separate branch. Its connection, character
+roster and elevator-wire changes, validation, and remaining native integration
+work are recorded in [four-player development](four-player-development.md).
+The audit below describes the original two-player checkpoint.
+
 Phase 7 re-audited the completed MVP against the expansion guardrails. New
 state uses bounded, canonically ordered `PlayerId` rosters where it affects
 simulation or persistence. Headless coverage already includes three-player

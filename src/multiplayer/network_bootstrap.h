@@ -83,10 +83,13 @@ enum class NetworkBootstrapError {
 
 class NetworkBootstrap {
 public:
+    // Larger guest welcome bounds require explicit opt-in. Host mode remains
+    // two-player; HostRosterBootstrap owns four-player admission separately.
     bool start(const NetworkLaunchOptions& options,
         std::uint64_t contentDigest,
         SessionId hostSessionId = {},
-        std::uint32_t connectTimeoutMilliseconds = 5000);
+        std::uint32_t connectTimeoutMilliseconds = 5000,
+        std::uint32_t maximumPlayers = 2);
     void poll();
     void stop();
 
@@ -114,6 +117,7 @@ private:
     NetworkBootstrapError _error = NetworkBootstrapError::None;
     HandshakeRejection _rejection = HandshakeRejection::None;
     std::uint64_t _contentDigest = 0;
+    std::uint32_t _maximumPlayers = 2;
     SessionId _sessionId;
     PlayerId _localPlayerId;
     ReconnectToken _reconnectToken;

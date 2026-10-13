@@ -108,7 +108,7 @@ HandshakeError encodeHandshakeMessage(const HandshakeMessage& message, ProtocolE
         if (welcome->sessionId.value == 0) {
             return HandshakeError::InvalidSessionId;
         }
-        if (welcome->assignedPlayerId != kHostPlayerId && welcome->assignedPlayerId != kGuestPlayerId) {
+        if (!isValid(welcome->assignedPlayerId) || welcome->assignedPlayerId.value > kMaximumHandshakePlayers) {
             return HandshakeError::InvalidPlayerId;
         }
         appendHeader(envelope.payload, HandshakeMessageType::Welcome);
@@ -212,7 +212,7 @@ HandshakeDecodeResult decodeHandshakeMessage(const ProtocolEnvelope& envelope)
         std::copy_n(envelope.payload.begin() + kHandshakeHeaderSize + 12,
             kReconnectTokenSize,
             welcome.reconnectToken.bytes.begin());
-        if (welcome.assignedPlayerId != kHostPlayerId && welcome.assignedPlayerId != kGuestPlayerId) {
+        if (!isValid(welcome.assignedPlayerId) || welcome.assignedPlayerId.value > kMaximumHandshakePlayers) {
             result.error = HandshakeError::InvalidPlayerId;
             return result;
         }

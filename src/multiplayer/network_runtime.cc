@@ -6238,9 +6238,12 @@ bool networkRuntimeRunSmokeTest()
                                 eventApplied = elevator != nullptr
                                     && elevator->actorId == scenarioCommand.actorId
                                     && elevator->elevatorType == elevatorFixture->elevatorType
-                                    && elevator->hostElevation == elevatorFixture->sourceElevation
-                                    && elevator->hostTile == elevatorFixture->hostTile
-                                    && elevator->guestElevation == elevatorFixture->destinationElevation
+                                    && elevator->placements.size() == 2
+                                    && elevator->placements[0].playerId == kHostPlayerId
+                                    && elevator->placements[0].elevation == elevatorFixture->sourceElevation
+                                    && elevator->placements[0].tile == elevatorFixture->hostTile
+                                    && elevator->placements[1].playerId == kGuestPlayerId
+                                    && elevator->placements[1].elevation == elevatorFixture->destinationElevation
                                     && networkWorldApplyPeerElevator(*elevator);
                             } else if (event && event.event.sequence == expectedEventSequence
                                 && event.event.causedBy == scenarioCommand.sequence
@@ -6250,8 +6253,11 @@ bool networkRuntimeRunSmokeTest()
                                     && elevator->actorId == scenarioCommand.actorId
                                     && elevator->elevatorType == mapTransitionFixture->elevatorType
                                     && elevator->map == mapTransitionFixture->destinationMap
-                                    && elevator->hostElevation == mapTransitionFixture->destinationElevation
-                                    && elevator->guestElevation == mapTransitionFixture->destinationElevation
+                                    && !elevator->placements.empty()
+                                    && std::all_of(elevator->placements.begin(), elevator->placements.end(),
+                                        [&](const PlayerTransitionPlacement& placement) {
+                                            return placement.elevation == mapTransitionFixture->destinationElevation;
+                                        })
                                     && networkWorldApplyPeerElevator(*elevator);
                             } else if (event && event.event.sequence == expectedEventSequence
                                 && event.event.causedBy == scenarioCommand.sequence

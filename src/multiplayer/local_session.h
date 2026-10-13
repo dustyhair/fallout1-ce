@@ -2,6 +2,9 @@
 #define FALLOUT_MULTIPLAYER_LOCAL_SESSION_H_
 
 #include <cstdint>
+#include <map>
+#include <utility>
+#include <vector>
 
 #include "multiplayer/character_lobby.h"
 #include "multiplayer/entity_registry.h"
@@ -34,6 +37,8 @@ public:
     ~LocalSession();
 
     LocalSessionError start(Object* hostActor, Object* guestActor);
+    // Canonical contiguous IDs begin with the story host and contain 2–4 actors.
+    LocalSessionError start(const std::vector<std::pair<PlayerId, Object*>>& actors);
     void stop();
 
     bool isActive() const;
@@ -53,6 +58,8 @@ public:
 
     Transport* transportFor(PlayerId playerId);
     const Transport* transportFor(PlayerId playerId) const;
+    Transport* hostTransportForPeer(PlayerId playerId);
+    const Transport* hostTransportForPeer(PlayerId playerId) const;
 
     EntityRegistry& entities();
     const EntityRegistry& entities() const;
@@ -70,7 +77,7 @@ private:
     PlayerCharacterStateStore _players;
     CharacterLobby _characterLobby;
     bool _restoredPlayersReady = false;
-    LoopbackTransportPair _transports;
+    std::map<std::uint32_t, LoopbackTransportPair> _transports;
 };
 
 } // namespace multiplayer

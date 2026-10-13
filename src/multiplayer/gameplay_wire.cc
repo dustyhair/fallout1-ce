@@ -5,6 +5,7 @@
 #include <unordered_set>
 #include <variant>
 
+#include "game/map_defs.h"
 #include "multiplayer/combat_turn_controller.h"
 
 namespace fallout {
@@ -119,7 +120,7 @@ constexpr std::size_t kCapsDistributedEventBaseSize = kEventHeaderSize + 16;
 constexpr std::size_t kCapShareSize = 12;
 constexpr std::size_t kSkillEventSize = kEventHeaderSize + 16;
 constexpr std::size_t kItemUseEventSize = kEventHeaderSize + 12;
-constexpr std::size_t kElevatorEventSize = kEventHeaderSize + 40;
+constexpr std::size_t kElevatorEventBaseSize = kEventHeaderSize + 20;
 constexpr std::size_t kExitGridEventBaseSize = kEventHeaderSize + 20;
 constexpr std::size_t kRestEventSize = kEventHeaderSize + 24;
 constexpr std::size_t kWorldMapRouteCommandSize = kCommandHeaderSize + 12;
@@ -348,7 +349,7 @@ GameplayWireError validateCommand(const GameCommand& command)
     if (command.sequence.value == 0) {
         return GameplayWireError::InvalidCommandSequence;
     }
-    if (command.playerId != kHostPlayerId && command.playerId != kGuestPlayerId) {
+    if (!isSessionPlayerId(command.playerId)) {
         return GameplayWireError::InvalidPlayerId;
     }
     if (!isValid(command.actorId)) {
@@ -872,25 +873,34 @@ GameplayWireError validateEvent(const GameEvent& event)
             : GameplayWireError::InvalidEntityId;
     }
     if (const auto* elevator = std::get_if<ElevatorTransitionedEvent>(&event.payload)) {
-        return isValid(elevator->actorId)
-                && elevator->elevatorType >= 0
-                && elevator->elevatorType < 12
-                && elevator->map >= 0
-                && elevator->hostTile >= 0
-                && elevator->hostElevation >= 0
-                && elevator->hostElevation <= 2
-                && elevator->hostRotation >= 0
-                && elevator->hostRotation < kActorRotationCount
-                && elevator->guestTile >= 0
-                && elevator->guestElevation >= 0
-                && elevator->guestElevation <= 2
-                && elevator->guestRotation >= 0
-                && elevator->guestRotation < kActorRotationCount
-                && (elevator->hostElevation != elevator->guestElevation
-                    || elevator->hostTile != elevator->guestTile)
-                && elevator->phaseRevision != 0
-            ? GameplayWireError::None
-            : GameplayWireError::InvalidMove;
+        if (!isValid(elevator->actorId)
+            || elevator->elevatorType < 0 || elevator->elevatorType >= 12
+            || elevator->map < 0 || elevator->phaseRevision == 0
+            || elevator->placements.empty()
+            || elevator->placements.size() > kMaximumTransitionPlayers) {
+            return GameplayWireError::InvalidMove;
+        }
+        bool actingPlayerPresent = false;
+        for (std::size_t index = 0; index < elevator->placements.size(); index++) {
+            const PlayerTransitionPlacement& placement = elevator->placements[index];
+            if (!isValid(placement.playerId) || !isValid(placement.actorId)
+                || !hexGridTileIsValid(placement.tile)
+                || placement.elevation < 0 || placement.elevation > 2
+                || placement.rotation < 0 || placement.rotation >= kActorRotationCount
+                || (index > 0
+                    && elevator->placements[index - 1].playerId.value >= placement.playerId.value)) {
+                return GameplayWireError::InvalidMove;
+            }
+            actingPlayerPresent = actingPlayerPresent || placement.actorId == elevator->actorId;
+            for (std::size_t previous = 0; previous < index; previous++) {
+                const PlayerTransitionPlacement& prior = elevator->placements[previous];
+                if (prior.actorId == placement.actorId
+                    || (prior.tile == placement.tile && prior.elevation == placement.elevation)) {
+                    return GameplayWireError::InvalidMove;
+                }
+            }
+        }
+        return actingPlayerPresent ? GameplayWireError::None : GameplayWireError::InvalidMove;
     }
     if (const auto* exitGrid = std::get_if<ExitGridTransitionedEvent>(&event.payload)) {
         if (!isValid(exitGrid->actorId)
@@ -1849,13 +1859,15 @@ GameplayWireError encodeGameEvent(const GameEvent& event, ProtocolEnvelope& enve
         appendUInt32(envelope.payload, elevator->actorId.value);
         appendInt32(envelope.payload, elevator->elevatorType);
         appendInt32(envelope.payload, elevator->map);
-        appendInt32(envelope.payload, elevator->hostTile);
-        appendInt32(envelope.payload, elevator->hostElevation);
-        appendInt32(envelope.payload, elevator->hostRotation);
-        appendInt32(envelope.payload, elevator->guestTile);
-        appendInt32(envelope.payload, elevator->guestElevation);
-        appendInt32(envelope.payload, elevator->guestRotation);
         appendUInt32(envelope.payload, elevator->phaseRevision);
+        appendUInt32(envelope.payload, static_cast<std::uint32_t>(elevator->placements.size()));
+        for (const PlayerTransitionPlacement& placement : elevator->placements) {
+            appendUInt32(envelope.payload, placement.playerId.value);
+            appendUInt32(envelope.payload, placement.actorId.value);
+            appendInt32(envelope.payload, placement.tile);
+            appendInt32(envelope.payload, placement.elevation);
+            appendInt32(envelope.payload, placement.rotation);
+        }
     } else if (const auto* exitGrid = std::get_if<ExitGridTransitionedEvent>(&event.payload)) {
         appendEventHeader(event, EventType::ExitGridTransitioned, envelope.payload);
         appendUInt32(envelope.payload, exitGrid->actorId.value);
@@ -2367,24 +2379,38 @@ GameEventDecodeResult decodeGameEvent(const ProtocolEnvelope& envelope)
             EntityId { readUInt32(envelope.payload, 28) },
         };
         break;
-    case EventType::ElevatorTransitioned:
-        if (envelope.payload.size() != kElevatorEventSize) {
+    case EventType::ElevatorTransitioned: {
+        if (envelope.payload.size() < kElevatorEventBaseSize) {
             result.error = GameplayWireError::InvalidLength;
             return result;
         }
-        result.event.payload = ElevatorTransitionedEvent {
-            EntityId { readUInt32(envelope.payload, 20) },
-            readInt32(envelope.payload, 24),
-            readInt32(envelope.payload, 28),
-            readInt32(envelope.payload, 32),
-            readInt32(envelope.payload, 36),
-            readInt32(envelope.payload, 40),
-            readInt32(envelope.payload, 44),
-            readInt32(envelope.payload, 48),
-            readInt32(envelope.payload, 52),
-            readUInt32(envelope.payload, 56),
-        };
+        std::uint32_t placementCount = readUInt32(envelope.payload, 36);
+        if (placementCount == 0 || placementCount > kMaximumTransitionPlayers
+            || envelope.payload.size() != kElevatorEventBaseSize
+                    + static_cast<std::size_t>(placementCount) * kTransitionPlacementSize) {
+            result.error = GameplayWireError::InvalidLength;
+            return result;
+        }
+        ElevatorTransitionedEvent elevator;
+        elevator.actorId = EntityId { readUInt32(envelope.payload, 20) };
+        elevator.elevatorType = readInt32(envelope.payload, 24);
+        elevator.map = readInt32(envelope.payload, 28);
+        elevator.phaseRevision = readUInt32(envelope.payload, 32);
+        elevator.placements.reserve(placementCount);
+        for (std::uint32_t index = 0; index < placementCount; index++) {
+            std::size_t offset = kElevatorEventBaseSize
+                + static_cast<std::size_t>(index) * kTransitionPlacementSize;
+            elevator.placements.push_back(PlayerTransitionPlacement {
+                PlayerId { readUInt32(envelope.payload, offset) },
+                EntityId { readUInt32(envelope.payload, offset + 4) },
+                readInt32(envelope.payload, offset + 8),
+                readInt32(envelope.payload, offset + 12),
+                readInt32(envelope.payload, offset + 16),
+            });
+        }
+        result.event.payload = std::move(elevator);
         break;
+    }
     case EventType::ExitGridTransitioned: {
         if (envelope.payload.size() < kExitGridEventBaseSize) {
             result.error = GameplayWireError::InvalidLength;

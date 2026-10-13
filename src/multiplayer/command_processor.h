@@ -52,12 +52,7 @@ struct SharedModalExecution {
 struct ElevatorExecution {
     CommandExecutionStatus status = CommandExecutionStatus::InvalidAction;
     std::int32_t map = -1;
-    std::int32_t hostTile = -1;
-    std::int32_t hostElevation = -1;
-    std::int32_t hostRotation = 0;
-    std::int32_t guestTile = -1;
-    std::int32_t guestElevation = -1;
-    std::int32_t guestRotation = 0;
+    std::vector<PlayerTransitionPlacement> placements;
     std::uint32_t phaseRevision = 0;
 };
 

@@ -11,6 +11,7 @@ namespace fallout {
 namespace multiplayer {
 
 constexpr std::uint16_t kConnectionHandshakeVersion = 2;
+constexpr std::uint32_t kMaximumHandshakePlayers = 4;
 
 enum class HandshakeRejection : std::uint8_t {
     None = 0,

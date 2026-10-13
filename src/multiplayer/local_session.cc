@@ -12,54 +12,48 @@ LocalSession::~LocalSession()
 
 LocalSessionError LocalSession::start(Object* hostActor, Object* guestActor)
 {
-    if (_active) {
-        return LocalSessionError::AlreadyActive;
-    }
+    return start({ { kHostPlayerId, hostActor }, { kGuestPlayerId, guestActor } });
+}
 
-    if (hostActor == nullptr || guestActor == nullptr) {
-        return LocalSessionError::NullActor;
+LocalSessionError LocalSession::start(const std::vector<std::pair<PlayerId, Object*>>& actors)
+{
+    if (_active) return LocalSessionError::AlreadyActive;
+    if (actors.size() < 2 || actors.size() > kMaximumSessionPlayers) {
+        return LocalSessionError::InvalidPlayer;
     }
-
-    if (hostActor == guestActor) {
-        return LocalSessionError::SameActor;
+    std::vector<PlayerId> roster;
+    for (std::size_t index = 0; index < actors.size(); ++index) {
+        const auto& entry = actors[index];
+        if (entry.first.value != index + 1) return LocalSessionError::InvalidPlayer;
+        if (entry.second == nullptr) return LocalSessionError::NullActor;
+        for (std::size_t previous = 0; previous < index; ++previous) {
+            if (actors[previous].second == entry.second) return LocalSessionError::SameActor;
+        }
+        roster.push_back(entry.first);
     }
 
     _players.clear();
+    _entities.clear();
     _characterLobby.reset();
+    if (!_characterLobby.setPlayers(roster)) return LocalSessionError::InvalidPlayer;
     _restoredPlayersReady = false;
-
-    EntityRegistrationResult host = _entities.registerObject(hostActor, kHostPlayerId);
-    if (!host) {
-        _players.clear();
-        _entities.clear();
-        return LocalSessionError::RegistryFailure;
+    for (const auto& entry : actors) {
+        EntityRegistrationResult registered = _entities.registerObject(entry.second, entry.first);
+        PlayerCharacterState state;
+        state.id = entry.first;
+        state.actorId = registered.entityId;
+        state.ownership = PlayerOwnership::LocalControl;
+        state.connection = ConnectionState::Local;
+        if (!registered || _players.registerPlayer(state, _entities) != PlayerStateError::None) {
+            _players.clear();
+            _entities.clear();
+            return LocalSessionError::RegistryFailure;
+        }
     }
-
-    EntityRegistrationResult guest = _entities.registerObject(guestActor, kGuestPlayerId);
-    if (!guest) {
-        _players.clear();
-        _entities.clear();
-        return LocalSessionError::RegistryFailure;
+    _transports.clear();
+    for (std::size_t index = 1; index < actors.size(); ++index) {
+        _transports.emplace(actors[index].first.value, createLoopbackTransportPair());
     }
-
-    PlayerCharacterState hostState;
-    hostState.id = kHostPlayerId;
-    hostState.actorId = host.entityId;
-    hostState.ownership = PlayerOwnership::LocalControl;
-    hostState.connection = ConnectionState::Local;
-    PlayerCharacterState guestState;
-    guestState.id = kGuestPlayerId;
-    guestState.actorId = guest.entityId;
-    guestState.ownership = PlayerOwnership::LocalControl;
-    guestState.connection = ConnectionState::Local;
-    if (_players.registerPlayer(hostState, _entities) != PlayerStateError::None
-        || _players.registerPlayer(guestState, _entities) != PlayerStateError::None) {
-        _players.clear();
-        _entities.clear();
-        return LocalSessionError::RegistryFailure;
-    }
-
-    _transports = createLoopbackTransportPair();
     _phase = SessionPhase::Lobby;
     _phaseRevision = 1;
     _active = true;
@@ -70,14 +64,11 @@ void LocalSession::stop()
 {
     clearLocalPlayerIfBoundTo(*this);
 
-    if (_transports.first != nullptr) {
-        _transports.first->close();
+    for (auto& entry : _transports) {
+        if (entry.second.first != nullptr) entry.second.first->close();
+        if (entry.second.second != nullptr) entry.second.second->close();
     }
-    if (_transports.second != nullptr) {
-        _transports.second->close();
-    }
-
-    _transports = {};
+    _transports.clear();
     _players.clear();
     _characterLobby.reset();
     _restoredPlayersReady = false;
@@ -170,24 +161,18 @@ LocalSessionError LocalSession::restorePlayerCharacters(const MultiplayerSaveSid
         return LocalSessionError::InvalidSaveState;
     }
 
-    const SavedPlayerCharacter* host = nullptr;
-    const SavedPlayerCharacter* guest = nullptr;
-    for (const SavedPlayerCharacter& saved : sidecar.players) {
-        if (saved.playerId == kHostPlayerId) {
-            host = &saved;
-        } else if (saved.playerId == kGuestPlayerId) {
-            guest = &saved;
+    const auto roster = _players.playerIds();
+    if (sidecar.players.size() != roster.size()) return LocalSessionError::InvalidSaveState;
+    for (std::size_t index = 0; index < roster.size(); ++index) {
+        if (sidecar.players[index].playerId != roster[index]) {
+            return LocalSessionError::InvalidSaveState;
         }
     }
-    if (host == nullptr || guest == nullptr) {
-        return LocalSessionError::InvalidSaveState;
-    }
-
-    if (_players.setName(host->playerId, host->name) != PlayerStateError::None
-        || _players.setBuild(host->playerId, host->build) != PlayerStateError::None
-        || _players.setName(guest->playerId, guest->name) != PlayerStateError::None
-        || _players.setBuild(guest->playerId, guest->build) != PlayerStateError::None) {
-        return LocalSessionError::InvalidSaveState;
+    for (const auto& saved : sidecar.players) {
+        if (_players.setName(saved.playerId, saved.name) != PlayerStateError::None
+            || _players.setBuild(saved.playerId, saved.build) != PlayerStateError::None) {
+            return LocalSessionError::InvalidSaveState;
+        }
     }
     _restoredPlayersReady = true;
     return LocalSessionError::None;
@@ -248,30 +233,31 @@ bool LocalSession::owns(PlayerId playerId, EntityId entityId) const
 
 Transport* LocalSession::transportFor(PlayerId playerId)
 {
-    if (!_active) {
-        return nullptr;
-    }
-    if (playerId == kHostPlayerId) {
-        return _transports.first.get();
-    }
-    if (playerId == kGuestPlayerId) {
-        return _transports.second.get();
-    }
-    return nullptr;
+    return const_cast<Transport*>(static_cast<const LocalSession&>(*this).transportFor(playerId));
 }
 
 const Transport* LocalSession::transportFor(PlayerId playerId) const
 {
-    if (!_active) {
-        return nullptr;
-    }
+    if (!_active) return nullptr;
+    // The original two-player host endpoint remains available to existing callers.
+    // Multiple streams must be addressed with hostTransportForPeer instead.
     if (playerId == kHostPlayerId) {
-        return _transports.first.get();
+        return _transports.size() == 1 ? hostTransportForPeer(kGuestPlayerId) : nullptr;
     }
-    if (playerId == kGuestPlayerId) {
-        return _transports.second.get();
-    }
-    return nullptr;
+    auto entry = _transports.find(playerId.value);
+    return entry != _transports.end() ? entry->second.second.get() : nullptr;
+}
+
+Transport* LocalSession::hostTransportForPeer(PlayerId playerId)
+{
+    return const_cast<Transport*>(static_cast<const LocalSession&>(*this).hostTransportForPeer(playerId));
+}
+
+const Transport* LocalSession::hostTransportForPeer(PlayerId playerId) const
+{
+    if (!_active) return nullptr;
+    auto entry = _transports.find(playerId.value);
+    return entry != _transports.end() ? entry->second.first.get() : nullptr;
 }
 
 EntityRegistry& LocalSession::entities()

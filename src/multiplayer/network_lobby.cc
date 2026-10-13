@@ -256,7 +256,8 @@ bool NetworkLobby::sendLocalElevator(std::int32_t elevatorType, std::int32_t des
     PlayerId playerId = _mode == NetworkLaunchMode::Host ? kHostPlayerId : kGuestPlayerId;
     EntityId actorId { playerId.value };
     return sendLocalAction(
-        ElevatorTransitionedEvent { actorId, elevatorType, 0, 0, 0, 0, 1, 0, 0, phaseRevision },
+        ElevatorTransitionedEvent { actorId, elevatorType, 0,
+            { PlayerTransitionPlacement { playerId, actorId, 0, 0, 0 } }, phaseRevision },
         ElevatorCommand { elevatorType, destinationLevel },
         phaseRevision);
 }

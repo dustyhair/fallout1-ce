@@ -72,10 +72,15 @@ add_library(fallout-multiplayer-core STATIC
     "src/multiplayer/loopback_transport.h"
     "src/multiplayer/network_bootstrap.cc"
     "src/multiplayer/network_bootstrap.h"
+    "src/multiplayer/host_roster_bootstrap.cc"
+    "src/multiplayer/host_roster_bootstrap.h"
     "src/multiplayer/network_lobby.cc"
     "src/multiplayer/network_lobby.h"
+    "src/multiplayer/roster_network_lobby.cc"
+    "src/multiplayer/roster_network_lobby.h"
     "src/multiplayer/player_character_state.cc"
     "src/multiplayer/player_character_state.h"
+    "src/multiplayer/player_transition_placement.h"
     "src/multiplayer/protocol.cc"
     "src/multiplayer/protocol.h"
     "src/multiplayer/protocol_diagnostics.cc"
@@ -158,6 +163,24 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         )
         target_link_libraries(fallout-multiplayer-core-test PRIVATE fallout-multiplayer-core)
         add_test(NAME multiplayer-core COMMAND fallout-multiplayer-core-test)
+
+        add_executable(fallout-local-session-roster-test tests/local_session_roster_test.cc)
+        target_link_libraries(fallout-local-session-roster-test PRIVATE fallout-multiplayer-core)
+        add_test(NAME local-session-roster COMMAND fallout-local-session-roster-test)
+
+        add_executable(fallout-four-player-tls-lobby-test tests/four_player_tls_lobby_test.cc)
+        target_link_libraries(fallout-four-player-tls-lobby-test PRIVATE fallout-multiplayer-core)
+        add_test(NAME four-player-tls-lobby COMMAND fallout-four-player-tls-lobby-test)
+        set_tests_properties(four-player-tls-lobby PROPERTIES TIMEOUT 45)
+
+        add_executable(fallout-host-roster-bootstrap-test tests/host_roster_bootstrap_test.cc)
+        target_link_libraries(fallout-host-roster-bootstrap-test PRIVATE fallout-multiplayer-core)
+        add_test(NAME host-roster-bootstrap COMMAND fallout-host-roster-bootstrap-test)
+        set_tests_properties(host-roster-bootstrap PROPERTIES TIMEOUT 45)
+
+        add_executable(fallout-roster-network-lobby-test tests/roster_network_lobby_test.cc)
+        target_link_libraries(fallout-roster-network-lobby-test PRIVATE fallout-multiplayer-core)
+        add_test(NAME roster-network-lobby COMMAND fallout-roster-network-lobby-test)
     endif()
 endif()
 

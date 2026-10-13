@@ -9,7 +9,7 @@
 namespace fallout {
 namespace multiplayer {
 
-constexpr std::uint16_t kGameplayWireVersion = 47;
+constexpr std::uint16_t kGameplayWireVersion = 48;
 
 enum class GameplayWireError {
     None,

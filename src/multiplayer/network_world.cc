@@ -54,6 +54,7 @@
 #include "multiplayer/direct_trade_controller.h"
 #include "multiplayer/local_player_context.h"
 #include "multiplayer/local_session.h"
+#include "multiplayer/player_transition_placement.h"
 #include "multiplayer/loot_distribution_controller.h"
 #include "multiplayer/presentation_bridge.h"
 #include "plib/gnw/debug.h"
@@ -301,27 +302,21 @@ bool capturePlayerPlacementRoster(std::vector<PlayerTransitionPlacement>& placem
     return true;
 }
 
-bool applyPlayerPlacementRoster(const std::vector<PlayerTransitionPlacement>& placements)
+bool validatePlayerPlacementRoster(const std::vector<PlayerTransitionPlacement>& placements)
 {
     auto roster = playerActorRoster();
-    if (!roster.has_value() || placements.size() != roster->size()) return false;
-    std::unordered_set<PlayerId, PlayerIdHash> seen;
-    for (const PlayerTransitionPlacement& placement : placements) {
-        auto slot = std::find_if(roster->begin(), roster->end(), [&](const PlayerActorSlot& entry) {
-            return entry.playerId == placement.playerId;
-        });
-        if (slot == roster->end() || slot->actorId != placement.actorId
-            || !seen.insert(placement.playerId).second
-            || !hexGridTileIsValid(placement.tile)
-            || !elevationIsValid(placement.elevation)
-            || placement.rotation < 0 || placement.rotation >= ROTATION_COUNT) {
-            return false;
-        }
-        for (const PlayerTransitionPlacement& prior : placements) {
-            if (&prior == &placement) break;
-            if (prior.tile == placement.tile && prior.elevation == placement.elevation) return false;
-        }
+    if (!roster.has_value()) return false;
+    std::vector<std::pair<PlayerId, EntityId>> actors;
+    actors.reserve(roster->size());
+    for (const PlayerActorSlot& slot : *roster) {
+        actors.emplace_back(slot.playerId, slot.actorId);
     }
+    return playerTransitionPlacementsMatchRoster(placements, actors);
+}
+
+bool applyPlayerPlacementRoster(const std::vector<PlayerTransitionPlacement>& placements)
+{
+    if (!validatePlayerPlacementRoster(placements)) return false;
     for (const PlayerTransitionPlacement& placement : placements) {
         Object* actor = session.entities().findObject(placement.actorId);
         register_clear(actor);
@@ -444,22 +439,8 @@ bool placeReadyElevatorRiders(PlayerId actingPlayer,
 
 bool fillElevatorExecutionFromRoster(ElevatorExecution& execution)
 {
-    std::vector<PlayerTransitionPlacement> placements;
-    if (!capturePlayerPlacementRoster(placements) || placements.size() != 2) return false;
-    for (const PlayerTransitionPlacement& placement : placements) {
-        if (placement.playerId == kHostPlayerId) {
-            execution.hostTile = placement.tile;
-            execution.hostElevation = placement.elevation;
-            execution.hostRotation = placement.rotation;
-        } else if (placement.playerId == kGuestPlayerId) {
-            execution.guestTile = placement.tile;
-            execution.guestElevation = placement.elevation;
-            execution.guestRotation = placement.rotation;
-        } else {
-            return false;
-        }
-    }
-    return execution.hostTile >= 0 && execution.guestTile >= 0;
+    return capturePlayerPlacementRoster(execution.placements)
+        && validatePlayerPlacementRoster(execution.placements);
 }
 
 bool worldMapProposalSourceReady()
@@ -2672,8 +2653,9 @@ public:
     ElevatorExecution useElevator(Object* actor, const ElevatorCommand& command) override
     {
         ElevatorExecution execution;
-        Object* host = session.entities().findObject(session.playerActorId(kHostPlayerId));
-        Object* guest = session.entities().findObject(session.playerActorId(kGuestPlayerId));
+        std::vector<PlayerTransitionPlacement> previous;
+        if (!capturePlayerPlacementRoster(previous)
+            || !validatePlayerPlacementRoster(previous)) return execution;
         std::optional<EntityId> actingActorId = session.entities().findEntity(actor);
         PlayerCharacterState* actingPlayer = actingActorId.has_value()
             ? session.players().findByActor(*actingActorId)
@@ -2681,8 +2663,6 @@ public:
         int sourceTile = -1;
         if (isInCombat()
             || actor == nullptr
-            || host == nullptr
-            || guest == nullptr
             || actingPlayer == nullptr
             || session.phase() != SessionPhase::Exploration
             || !elevator_get_source(command.elevatorType, map_data.field_34, actor->elevation, &sourceTile)
@@ -2711,8 +2691,6 @@ public:
                 || !loadSharedMap(destinationMap)) {
                 return execution;
             }
-            host = session.entities().findObject(session.playerActorId(kHostPlayerId));
-            guest = session.entities().findObject(session.playerActorId(kGuestPlayerId));
             bool loaded = map_data.field_34 == destinationMap
                 && placePlayerRosterAtDestination(kHostPlayerId,
                     destinationTile, destinationElevation, ROTATION_SE);
@@ -2733,12 +2711,6 @@ public:
             return execution;
         }
 
-        int oldHostTile = host->tile;
-        int oldHostElevation = host->elevation;
-        int oldHostRotation = host->rotation;
-        int oldGuestTile = guest->tile;
-        int oldGuestElevation = guest->elevation;
-        int oldGuestRotation = guest->rotation;
         int oldMapElevation = map_elevation;
         std::vector<PlayerId> riders;
         bool placed = placeReadyElevatorRiders(actingPlayer->id,
@@ -2746,24 +2718,19 @@ public:
         Object* localActor = localPlayerActor();
         int localElevation = localActor != nullptr ? localActor->elevation : oldMapElevation;
         placed = placed && (localElevation == map_elevation || map_set_elevation(localElevation) == 0);
+        for (PlayerId playerId : riders) {
+            if (!placed) break;
+            Object* rider = session.entities().findObject(session.playerActorId(playerId));
+            placed = rider != nullptr && obj_set_rotation(rider, ROTATION_SE, nullptr) != -1;
+        }
         if (!placed
             || session.transitionTo(SessionPhase::Transition) != LocalSessionError::None
             || session.transitionTo(SessionPhase::Exploration) != LocalSessionError::None) {
-            obj_move_to_tile(host, oldHostTile, oldHostElevation, nullptr);
-            obj_move_to_tile(guest, oldGuestTile, oldGuestElevation, nullptr);
-            obj_set_rotation(host, oldHostRotation, nullptr);
-            obj_set_rotation(guest, oldGuestRotation, nullptr);
+            applyPlayerPlacementRoster(previous);
             map_set_elevation(oldMapElevation);
             session.transitionTo(SessionPhase::Exploration);
             return execution;
         }
-        for (PlayerId playerId : riders) {
-            Object* rider = session.entities().findObject(session.playerActorId(playerId));
-            if (rider == nullptr || obj_set_rotation(rider, ROTATION_SE, nullptr) == -1) {
-                return execution;
-            }
-        }
-
         execution.map = destinationMap;
         if (!fillElevatorExecutionFromRoster(execution)) return ElevatorExecution {};
         execution.status = CommandExecutionStatus::Applied;
@@ -4972,25 +4939,12 @@ bool networkWorldApplyPeerItemUse(const ItemUseStartedEvent& itemUse)
 
 bool networkWorldApplyPeerElevator(const ElevatorTransitionedEvent& elevator)
 {
-    Object* host = session.entities().findObject(session.playerActorId(kHostPlayerId));
-    Object* guest = session.entities().findObject(session.playerActorId(kGuestPlayerId));
+    PlayerCharacterState* actingPlayer = session.players().findByActor(elevator.actorId);
     if (!session.isActive()
-        || host == nullptr
-        || guest == nullptr
-        || elevator.elevatorType < 0
-        || elevator.elevatorType >= ELEVATOR_COUNT
-        || elevator.map < 0
-        || !hexGridTileIsValid(elevator.hostTile)
-        || !elevationIsValid(elevator.hostElevation)
-        || elevator.hostRotation < 0
-        || elevator.hostRotation >= ROTATION_COUNT
-        || !hexGridTileIsValid(elevator.guestTile)
-        || !elevationIsValid(elevator.guestElevation)
-        || elevator.guestRotation < 0
-        || elevator.guestRotation >= ROTATION_COUNT
-        || (elevator.hostElevation == elevator.guestElevation
-            && elevator.hostTile == elevator.guestTile)
-        || elevator.phaseRevision == 0) {
+        || actingPlayer == nullptr
+        || elevator.elevatorType < 0 || elevator.elevatorType >= ELEVATOR_COUNT
+        || elevator.map < 0 || elevator.phaseRevision == 0
+        || !validatePlayerPlacementRoster(elevator.placements)) {
         return false;
     }
 
@@ -4998,30 +4952,16 @@ bool networkWorldApplyPeerElevator(const ElevatorTransitionedEvent& elevator)
     if (mapChanged) {
         if (elevator.phaseRevision < 2
             || session.applyAuthoritativePhase(SessionPhase::Transition, elevator.phaseRevision - 1) != LocalSessionError::None
-            || !loadSharedMap(elevator.map)) {
-            return false;
-        }
-        host = session.entities().findObject(session.playerActorId(kHostPlayerId));
-        guest = session.entities().findObject(session.playerActorId(kGuestPlayerId));
-        if (host == nullptr || guest == nullptr || map_data.field_34 != elevator.map) {
+            || !loadSharedMap(elevator.map)
+            || map_data.field_34 != elevator.map) {
             return false;
         }
     } else if (session.applyAuthoritativePhase(SessionPhase::Exploration, elevator.phaseRevision) != LocalSessionError::None) {
         return false;
     }
 
-    std::vector<PlayerTransitionPlacement> placements {
-        PlayerTransitionPlacement {
-            kHostPlayerId, session.playerActorId(kHostPlayerId),
-            elevator.hostTile, elevator.hostElevation, elevator.hostRotation,
-        },
-        PlayerTransitionPlacement {
-            kGuestPlayerId, session.playerActorId(kGuestPlayerId),
-            elevator.guestTile, elevator.guestElevation, elevator.guestRotation,
-        },
-    };
     Object* localActor = localPlayerActor();
-    bool applied = applyPlayerPlacementRoster(placements)
+    bool applied = applyPlayerPlacementRoster(elevator.placements)
         && localActor != nullptr
         && map_set_elevation(localActor->elevation) == 0
         && (!mapChanged || registerWorldObjects());

@@ -2,7 +2,11 @@
 
 Gameplay messages use the shared protocol envelope and the session established by the handshake. Each direction continues its exact envelope sequence after the character lobby hands off the connection.
 
-Current gameplay wire version is **31**. Both peers must be rebuilt together.
+Current gameplay wire version is **48**. Every peer must be rebuilt together.
+Version 48 replaces the elevator event's fixed host/guest fields with a bounded,
+canonically ordered vector of player ID, actor ID, tile, elevation and rotation.
+Older gameplay payloads are rejected. The native four-player runtime is still
+under development; see [four-player development](four-player-development.md).
 Equipment commands carry the combat turn revision, three item IDs, active hand,
 and an action: set equipment, open inventory, or close inventory. Opening
 inventory charges its native AP cost once; equipment edits within that access
@@ -30,7 +34,7 @@ Skill commands carry a registered target and one of First Aid, Doctor, Lockpick,
 
 Item-use commands carry registered item and target identities. The host requires the item to be in the acting player's inventory and runs Fallout's normal action and target script. The peer event is only an ordered presentation boundary; consumption, scripts, queue changes, variables, reputation, and XP arrive through the authoritative checkpoint. Registered items absent from that checkpoint are destroyed on the replica.
 
-Elevator commands carry an installed-data elevator type and destination level, not a client-selected object pointer. The host resolves both the source and destination through Fallout's elevator table and requires the acting player within four hexes of the source. For a same-map destination, the other player joins only when also within four hexes on that source elevation; otherwise the players remain on separate floors. A cross-map destination requires that proximity from both players, advances through the authoritative `Transition` phase, loads and registers the destination on each process, and rebinds the recreated remote actor under its existing identity. An accepted event carries the elevator type, destination map, each player's exact tile, elevation and rotation, and the final phase revision. The replica applies those values without opening the elevator UI or running its rule-bearing scripts.
+Elevator commands carry an installed-data elevator type and destination level, not a client-selected object pointer. The host resolves both the source and destination through Fallout's elevator table and requires the acting player within four hexes of the source. For a same-map destination, other connected players join only when also within four hexes on that source elevation; otherwise they remain on their current floors. A cross-map destination requires that proximity from every connected player, advances through the authoritative `Transition` phase, loads and registers the destination on each process, and rebinds the recreated remote actor under its existing identity. An accepted event carries the elevator type, destination map, each player's exact tile, elevation and rotation, and the final phase revision. The replica applies those values without opening the elevator UI or running its rule-bearing scripts.
 
 Ordinary-exit commands name a canonically registered installed exit-grid entity. The host verifies its embedded destination, requires the acting player on the exact source hex and every connected participant within four hexes on the same elevation, then uses the same authoritative cross-map load boundary. The event carries the source identity, installed destination map, phase revision, and a bounded list of player ID, actor ID, tile, elevation, and rotation placements. Player and actor IDs must be unique and the acting actor must appear in the list. This roster-shaped event is the transition model for later rest and world-map work; it does not encode host/guest positions as fixed fields.
 

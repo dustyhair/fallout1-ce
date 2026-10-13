@@ -60,7 +60,7 @@ CharacterLobbyError validateCharacterSheet(const CharacterCreationSheet& sheet)
     if (sheet.version != kCharacterSheetVersion) {
         return CharacterLobbyError::UnsupportedVersion;
     }
-    if (sheet.playerId != kHostPlayerId && sheet.playerId != kGuestPlayerId) {
+    if (!isSessionPlayerId(sheet.playerId)) {
         return CharacterLobbyError::InvalidPlayerId;
     }
     if (sheet.name.empty()) {
@@ -284,6 +284,9 @@ CharacterLobbyError CharacterLobby::submit(const CharacterCreationSheet& submitt
         return error;
     }
 
+    if (std::find(_playerIds.begin(), _playerIds.end(), submittedSheet.playerId) == _playerIds.end()) {
+        return CharacterLobbyError::PlayerMissing;
+    }
     PlayerCharacterState* player = players.find(submittedSheet.playerId);
     if (player == nullptr) {
         return CharacterLobbyError::PlayerMissing;
@@ -291,45 +294,46 @@ CharacterLobbyError CharacterLobby::submit(const CharacterCreationSheet& submitt
 
     player->name = submittedSheet.name;
     player->build = characterBuildFromSheet(submittedSheet);
-    if (submittedSheet.playerId == kHostPlayerId) {
-        _hostSheet = submittedSheet;
-    } else {
-        _guestSheet = submittedSheet;
-    }
+    _sheets[submittedSheet.playerId] = submittedSheet;
     return CharacterLobbyError::None;
+}
+
+bool CharacterLobby::setPlayers(const std::vector<PlayerId>& playerIds)
+{
+    if (playerIds.size() < 2 || playerIds.size() > kMaximumSessionPlayers
+        || std::find(playerIds.begin(), playerIds.end(), kHostPlayerId) == playerIds.end()) {
+        return false;
+    }
+    for (std::size_t index = 0; index < playerIds.size(); index++) {
+        if (!isSessionPlayerId(playerIds[index])
+            || std::find(playerIds.begin(), playerIds.begin() + index, playerIds[index]) != playerIds.begin() + index) {
+            return false;
+        }
+    }
+    _playerIds = playerIds;
+    reset();
+    return true;
 }
 
 bool CharacterLobby::isReady(PlayerId playerId) const
 {
-    if (playerId == kHostPlayerId) {
-        return _hostSheet.has_value();
-    }
-    if (playerId == kGuestPlayerId) {
-        return _guestSheet.has_value();
-    }
-    return false;
+    return _sheets.find(playerId) != _sheets.end();
 }
 
 bool CharacterLobby::allPlayersReady() const
 {
-    return _hostSheet.has_value() && _guestSheet.has_value();
+    return std::all_of(_playerIds.begin(), _playerIds.end(), [this](PlayerId id) { return isReady(id); });
 }
 
 const CharacterCreationSheet* CharacterLobby::sheet(PlayerId playerId) const
 {
-    if (playerId == kHostPlayerId) {
-        return _hostSheet.has_value() ? &*_hostSheet : nullptr;
-    }
-    if (playerId == kGuestPlayerId) {
-        return _guestSheet.has_value() ? &*_guestSheet : nullptr;
-    }
-    return nullptr;
+    auto it = _sheets.find(playerId);
+    return it != _sheets.end() ? &it->second : nullptr;
 }
 
 void CharacterLobby::reset()
 {
-    _hostSheet.reset();
-    _guestSheet.reset();
+    _sheets.clear();
 }
 
 } // namespace multiplayer

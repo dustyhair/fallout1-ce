@@ -22,6 +22,12 @@ struct PlayerId {
 
 constexpr PlayerId kHostPlayerId { 1 };
 constexpr PlayerId kGuestPlayerId { 2 };
+constexpr std::size_t kMaximumSessionPlayers = 4;
+
+constexpr bool isSessionPlayerId(PlayerId id)
+{
+    return id.value >= 1 && id.value <= kMaximumSessionPlayers;
+}
 
 constexpr bool isValid(PlayerId id)
 {
@@ -686,19 +692,6 @@ struct ItemUseStartedEvent {
     EntityId targetId;
 };
 
-struct ElevatorTransitionedEvent {
-    EntityId actorId;
-    std::int32_t elevatorType = -1;
-    std::int32_t map = -1;
-    std::int32_t hostTile = -1;
-    std::int32_t hostElevation = -1;
-    std::int32_t hostRotation = 0;
-    std::int32_t guestTile = -1;
-    std::int32_t guestElevation = -1;
-    std::int32_t guestRotation = 0;
-    std::uint32_t phaseRevision = 0;
-};
-
 constexpr std::size_t kMaximumTransitionPlayers = 16;
 
 struct PlayerTransitionPlacement {
@@ -707,6 +700,14 @@ struct PlayerTransitionPlacement {
     std::int32_t tile = -1;
     std::int32_t elevation = -1;
     std::int32_t rotation = 0;
+};
+
+struct ElevatorTransitionedEvent {
+    EntityId actorId;
+    std::int32_t elevatorType = -1;
+    std::int32_t map = -1;
+    std::vector<PlayerTransitionPlacement> placements;
+    std::uint32_t phaseRevision = 0;
 };
 
 struct ExitGridTransitionedEvent {

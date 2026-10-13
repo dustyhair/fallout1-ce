@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "game/skill_defs.h"
@@ -86,6 +87,8 @@ CharacterSheetDecodeResult decodeCharacterSheet(const std::vector<std::uint8_t>&
 
 class CharacterLobby {
 public:
+    // Changing membership clears submitted sheets. The legacy default is two players.
+    bool setPlayers(const std::vector<PlayerId>& playerIds);
     CharacterLobbyError submit(const CharacterCreationSheet& sheet, PlayerCharacterStateStore& players);
     bool isReady(PlayerId playerId) const;
     bool allPlayersReady() const;
@@ -93,8 +96,8 @@ public:
     void reset();
 
 private:
-    std::optional<CharacterCreationSheet> _hostSheet;
-    std::optional<CharacterCreationSheet> _guestSheet;
+    std::vector<PlayerId> _playerIds { kHostPlayerId, kGuestPlayerId };
+    std::unordered_map<PlayerId, CharacterCreationSheet, PlayerIdHash> _sheets;
 };
 
 } // namespace multiplayer

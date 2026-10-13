@@ -9,8 +9,8 @@ namespace multiplayer {
 
 AuthoritativeCommandResult CommandProcessor::process(const GameCommand& command, LocalSession& session, CommandExecutor& executor)
 {
-    if (!isValid(command.playerId)
-        || (command.playerId != kHostPlayerId && command.playerId != kGuestPlayerId)
+    if (!isSessionPlayerId(command.playerId)
+        || (session.isActive() && session.players().find(command.playerId) == nullptr)
         || !isValid(command.actorId)
         || command.sequence.value == 0) {
         return reject(command, CommandRejection::Malformed);
@@ -333,12 +333,7 @@ AuthoritativeCommandResult CommandProcessor::process(const GameCommand& command,
                 command.actorId,
                 elevator->elevatorType,
                 elevatorExecution.map,
-                elevatorExecution.hostTile,
-                elevatorExecution.hostElevation,
-                elevatorExecution.hostRotation,
-                elevatorExecution.guestTile,
-                elevatorExecution.guestElevation,
-                elevatorExecution.guestRotation,
+                std::move(elevatorExecution.placements),
                 elevatorExecution.phaseRevision,
             };
         } else if (exitGrid != nullptr) {

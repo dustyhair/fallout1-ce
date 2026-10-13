@@ -253,13 +253,15 @@ const char* networkLaunchParseErrorMessage(NetworkLaunchParseError error)
 bool NetworkBootstrap::start(const NetworkLaunchOptions& options,
     std::uint64_t contentDigest,
     SessionId hostSessionId,
-    std::uint32_t connectTimeoutMilliseconds)
+    std::uint32_t connectTimeoutMilliseconds,
+    std::uint32_t maximumPlayers)
 {
     stop();
     _options = options;
     _error = NetworkBootstrapError::None;
     _rejection = HandshakeRejection::None;
     _contentDigest = contentDigest;
+    _maximumPlayers = maximumPlayers;
     _sessionId = {};
     _localPlayerId = {};
     _reconnectToken = {};
@@ -270,7 +272,8 @@ bool NetworkBootstrap::start(const NetworkLaunchOptions& options,
         _state = NetworkBootstrapState::Disabled;
         return true;
     }
-    if (contentDigest == 0
+    if (contentDigest == 0 || maximumPlayers < 2 || maximumPlayers > kMaximumHandshakePlayers
+        || (options.mode == NetworkLaunchMode::Host && maximumPlayers != 2)
         || (options.mode == NetworkLaunchMode::Join && options.port == 0)) {
         fail(NetworkBootstrapError::InvalidOptions);
         return false;
@@ -531,11 +534,13 @@ void NetworkBootstrap::pollGuestHandshake()
     }
 
     if (const auto* welcome = std::get_if<HandshakeWelcome>(&decodedHandshake.message)) {
-        if (welcome->assignedPlayerId != kGuestPlayerId) {
+        if (welcome->assignedPlayerId.value < kGuestPlayerId.value
+            || welcome->assignedPlayerId.value > _maximumPlayers) {
             fail(NetworkBootstrapError::UnexpectedHandshake);
             return;
         }
         _sessionId = welcome->sessionId;
+        _localPlayerId = welcome->assignedPlayerId;
         _reconnectToken = welcome->reconnectToken;
         _peerIdentity = _transport->peerIdentity();
         if (!_peerIdentity.has_value()) {

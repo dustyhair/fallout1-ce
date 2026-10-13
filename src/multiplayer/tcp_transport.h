@@ -52,7 +52,7 @@ private:
     std::unique_ptr<Impl> _impl;
 
     friend struct TcpListenResult;
-    friend TcpListenResult listenTcp(std::uint16_t port);
+    friend TcpListenResult listenTcp(std::uint16_t port, std::uint32_t backlog);
 };
 
 struct TcpListenResult {
@@ -75,7 +75,7 @@ struct TcpConnectResult {
     }
 };
 
-TcpListenResult listenTcp(std::uint16_t port);
+TcpListenResult listenTcp(std::uint16_t port, std::uint32_t backlog = 2);
 TcpConnectResult connectTcp(const std::string& host,
     std::uint16_t port,
     std::uint32_t timeoutMilliseconds = 5000,

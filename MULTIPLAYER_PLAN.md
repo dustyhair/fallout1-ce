@@ -636,6 +636,11 @@ Exit condition: the compatibility campaign completes without unresolved authorit
 
 ### Post-MVP milestone: more than two players
 
+Development began on `multiplayer-four-player` on October 12, 2026 from
+`fdea936`. See [four-player development](docs/multiplayer/four-player-development.md)
+for the first connection/lobby/actor/transition changes and the remaining
+native gameplay and recovery work. Native launch modes still support two players.
+
 This milestone begins only after the two-player compatibility campaign is
 stable. Supporting a third or fourth guest should be the same architecture
 change with a different configured maximum; the eventual product limit remains

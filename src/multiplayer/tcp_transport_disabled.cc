@@ -23,8 +23,11 @@ std::optional<TransportPeerIdentity> TcpListener::identity() const { return std:
 bool TcpListener::isOpen() const { return false; }
 void TcpListener::close() { _impl.reset(); }
 
-TcpListenResult listenTcp(std::uint16_t)
+TcpListenResult listenTcp(std::uint16_t, std::uint32_t backlog)
 {
+    if (backlog == 0 || backlog > 16) {
+        return { TcpError::InvalidArgument, nullptr };
+    }
     return { TcpError::SocketApiUnavailable, nullptr };
 }
 

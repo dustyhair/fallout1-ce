@@ -680,9 +680,13 @@ void TcpListener::close()
     }
 }
 
-TcpListenResult listenTcp(std::uint16_t port)
+TcpListenResult listenTcp(std::uint16_t port, std::uint32_t backlog)
 {
     TcpListenResult result;
+    if (backlog == 0 || backlog > 16) {
+        result.error = TcpError::InvalidArgument;
+        return result;
+    }
     if (!initializeSocketApi()) {
         result.error = TcpError::SocketApiUnavailable;
         return result;
@@ -710,7 +714,7 @@ TcpListenResult listenTcp(std::uint16_t port)
         result.error = TcpError::BindFailed;
         return result;
     }
-    if (::listen(socket, 2) != 0) {
+    if (::listen(socket, static_cast<int>(backlog)) != 0) {
         closeSocket(socket);
         result.error = TcpError::ListenFailed;
         return result;
