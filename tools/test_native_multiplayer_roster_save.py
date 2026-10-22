@@ -37,6 +37,60 @@ class Reader:
         return struct.unpack(format_string, self.take(struct.calcsize(format_string)))
 
 
+def inspect_native_roster_tree(blob, object_ids, script_ids):
+    """Decode every object in the smoke fixture, independently of the engine.
+
+    Native item records omit their item type. The fixture uses these stock
+    prototypes, whose update records contain the listed extra 32-bit words.
+    Fail on a new prototype until its native record is explicitly covered.
+    """
+    item_words = {4: 3, 8: 3, 29: 2, 40: 1, 41: 2, 79: 3, 211: 1}
+    reader = Reader(blob)
+    records = []
+
+    def visit(depth, quantity):
+        if depth > 64 or len(records) >= 4096:
+            raise RuntimeError('native smoke inventory exceeds tree bounds')
+        header = reader.unpack('>18i')
+        object_id, tile, frame, rotation, fid = header[0], header[1], header[6], header[7], header[8]
+        flags, elevation, pid, sid = header[9], header[10], header[11], header[16]
+        entries, capacity, unused_pointer = reader.unpack('>3i')
+        expected_type = 1 if depth == 0 else 0
+        if (object_id < 0 or object_id in object_ids or pid >> 24 != expected_type
+                or fid >> 24 & 0xF != expected_type or frame < 0 or rotation not in range(6)
+                or elevation not in range(3) or not -1 <= tile < 40000
+                or header[13] not in range(9) or header[14] < 0
+                or flags & 0x4 or entries < 0 or entries > 4096 or capacity < entries
+                or unused_pointer != 0 or sid < -1 or sid >= 0x05000000):
+            raise RuntimeError(f'invalid native smoke object id={object_id} pid={pid} sid={sid}')
+        if sid != -1:
+            if sid in script_ids:
+                raise RuntimeError(f'duplicate native smoke script identity {sid}')
+            script_ids.add(sid)
+        object_ids.add(object_id)
+        if depth == 0:
+            if pid != 0x1000000 or sid != -1 or tile < 0:
+                raise RuntimeError('native smoke root is not a placed remote player')
+            words = 11
+        else:
+            if pid not in item_words:
+                raise RuntimeError(f'native smoke prototype {pid} is not covered by disk inspection')
+            words = item_words[pid]
+        data = reader.unpack(f'>{words}i')
+        records.append({'id': object_id, 'pid': pid, 'sid': sid, 'flags': flags,
+                        'depth': depth, 'quantity': quantity, 'data': data})
+        for _ in range(entries):
+            child_quantity, = reader.unpack('>i')
+            if child_quantity <= 0:
+                raise RuntimeError('native smoke stack has invalid quantity')
+            visit(depth + 1, child_quantity)
+
+    visit(0, 1)
+    if reader.offset != len(blob):
+        raise RuntimeError('native smoke actor tree has trailing bytes')
+    return records
+
+
 def inspect_saved_slot(host_profile, players):
     candidates = [path for path in host_profile.rglob('*')
                   if path.name.upper() == 'MULTI.DAT' and path.parent.name.upper() == 'SLOT01']
@@ -63,6 +117,8 @@ def inspect_saved_slot(host_profile, players):
     remote_blobs = []
     tokens = []
     native_ids = set()
+    script_ids = set()
+    native_records = {}
     builds = []
     actor_ids = {}
     minimum_inventory_objects = {}
@@ -94,11 +150,10 @@ def inspect_saved_slot(host_profile, players):
         tile, = struct.unpack_from('>i', blob, 4)
         pid, = struct.unpack_from('>i', blob, 44)
         sid, = struct.unpack_from('>i', blob, 64)
-        inventory_entries, = struct.unpack_from('>i', blob, 72)
         if object_id < 0 or object_id in native_ids or pid != 0x1000000 or sid != -1 or not 0 <= tile < 40000:
             raise RuntimeError(f'player {player_id} native actor identity/placement is invalid')
-        native_ids.add(object_id)
-        minimum_inventory_objects[player_id] = inventory_entries
+        native_records[player_id] = inspect_native_roster_tree(blob, native_ids, script_ids)
+        minimum_inventory_objects[player_id] = len(native_records[player_id]) - 1
         tokens.append(token)
         remote_blobs.append(hashlib.sha256(blob).hexdigest())
     if len(set(remote_blobs)) != players - 1:
@@ -116,7 +171,7 @@ def inspect_saved_slot(host_profile, players):
         raise RuntimeError('saved entity ownership contains duplicate identities')
     for player_id, actor_id in actor_ids.items():
         owned = {entity for entity, owner in ownership if owner == player_id}
-        if actor_id not in owned or len(owned) - 1 < minimum_inventory_objects.get(player_id, 0):
+        if actor_id not in owned or (player_id != 1 and len(owned) - 1 != minimum_inventory_objects[player_id]):
             raise RuntimeError(f'player {player_id} native inventory is missing from saved entity ownership')
     activity_count, = reader.unpack('>I')
     if activity_count > 64:
@@ -127,7 +182,59 @@ def inspect_saved_slot(host_profile, players):
     if reader.offset != len(payload):
         raise RuntimeError('native sidecar has unexplained trailing data')
     return {'path': path, 'bytes': data, 'generation': generation,
-            'blob_digests': remote_blobs, 'build_digests': builds}
+            'blob_digests': remote_blobs, 'build_digests': builds, 'native_records': native_records}
+
+
+def find_native_item_script_record(data, script_id, object_id):
+    """Locate the fixed header of an item script in a native map fixture."""
+    if script_id >> 24 != 3 or object_id < 0:
+        raise RuntimeError('native item script probe requires an item SID and native object ID')
+    signature = struct.pack('>i', script_id)
+    matches = []
+    offset = 0
+    while True:
+        offset = data.find(signature, offset)
+        if offset < 0:
+            break
+        if offset % 4 == 0 and offset + 24 <= len(data):
+            sid, next_script, flags, script_index, program, native_id = struct.unpack_from('>6i', data, offset)
+            if script_index >= 0 and program == 0 and native_id == object_id:
+                matches.append(offset)
+        offset += 1
+    return matches
+
+
+def probe_corrupt_item_script(profiles, port, saved, record):
+    matches = []
+    for path in saved['path'].parent.iterdir():
+        if path.suffix.upper() != '.SAV':
+            continue
+        original = path.read_bytes()
+        for offset in find_native_item_script_record(original, record['sid'], record['id']):
+            matches.append((path, original, offset))
+    if len(matches) != 1:
+        raise RuntimeError(f'expected one native item script record to corrupt, found {len(matches)}')
+    path, original, offset = matches[0]
+    corrupted = bytearray(original)
+    struct.pack_into('>i', corrupted, offset + 20, record['id'] ^ 0x40000000)
+    try:
+        path.write_bytes(corrupted)
+        try:
+            run_wave(profiles, port, 'corrupt-script', False, True)
+        except RuntimeError as error:
+            host_log = (profiles[0] / 'corrupt-script.log').read_text(errors='replace')
+            if 'Multiplayer saved roster restore failed: gate=script_identity.' not in host_log:
+                raise RuntimeError(f'corrupt native script missed its pre-adoption rejection gate: {error}') from error
+            if 'NATIVE_ROSTER_ENTERED player=1 ' in host_log or 'NATIVE_ROSTER_WORLD_PASS' in host_log:
+                raise RuntimeError('corrupt native script was adopted before rejection')
+        else:
+            raise RuntimeError('corrupt native script was accepted')
+    finally:
+        path.write_bytes(original)
+    if saved['path'].read_bytes() != saved['bytes'] or path.read_bytes() != original:
+        raise RuntimeError('native item script probe changed the published save')
+    print(f'NATIVE_MULTIPLAYER_ROSTER_SCRIPT_ID_REJECT_PASS players={len(profiles)} '
+          f'wrong_native_id=1 before_adoption=1 native_map_restored=1 sidecar_unchanged=1', flush=True)
 
 
 def prepare_profiles(root, binary, data_root, players):
@@ -172,10 +279,13 @@ def saved_player_states(text, stage, players):
     return states
 
 
-def run_wave(profiles, port, wave, travel):
+def run_wave(profiles, port, wave, travel, real_item_script=False):
     players = len(profiles)
     processes = []
     env = dict(os.environ, TMPDIR='/var/tmp', SDL_AUDIODRIVER='dummy', SDL_RENDER_DRIVER='software')
+    env.pop('FALLOUT_NATIVE_ROSTER_REAL_ITEM_SCRIPT', None)
+    if real_item_script:
+        env['FALLOUT_NATIVE_ROSTER_REAL_ITEM_SCRIPT'] = '1'
 
     def log(profile):
         path = profile / f'{wave}.log'
@@ -263,6 +373,33 @@ def run_wave(profiles, port, wave, travel):
             for invariant in ('inventories_preserved', 'builds_preserved', 'remote_timers_preserved'):
                 if proof.get(invariant) != '1':
                     raise RuntimeError(f'{proof_marker} lacks {invariant} proof: {proof}')
+        else:
+            if 'Multiplayer save preflight failed: native object identities are ambiguous.' not in log(profiles[0]):
+                raise RuntimeError('normal native save API did not reach its identity rejection gate')
+            refused = marker_fields(log(profiles[0]), 'NATIVE_ROSTER_SAVE_IDENTITY_REJECT_PASS')
+            if refused.get('slot') != '0' or any(refused.get(field) != '1' for field in (
+                    'files_unchanged', 'native_forest_unchanged', 'queue_unchanged', 'script_bindings_unchanged',
+                    'cursor_unchanged', 'save_context_unchanged')):
+                raise RuntimeError(f'native identity rejection changed a published slot or live state: {refused}')
+            if travel:
+                traveled = marker_fields(log(profiles[0]), 'NATIVE_ROSTER_WORLD_PASS stage=map-travel')
+                for field in ('native_load', 'actor_ids_preserved', 'inventory_preserved',
+                              'remote_timers_preserved', 'obj_dude_identity', 'native_ids_unique',
+                              'nested_script_owner_preserved', 'nested_script_locals_preserved',
+                              'nested_timer_exit_applied',
+                              'real_item_script_program' if real_item_script else 'synthetic_script_metadata'):
+                    if traveled.get(field) != '1':
+                        raise RuntimeError(f'native travel fixture omitted {field} proof: {traveled}')
+        if wave == 'load' and real_item_script:
+            script = marker_fields(log(profiles[0]), 'NATIVE_ROSTER_REAL_ITEM_SCRIPT_PASS stage=loaded')
+            if script.get('player') != str(players) or any(script.get(field) != '1' for field in (
+                    'script_owner', 'native_id', 'real_program', 'local_vars')):
+                raise RuntimeError(f'loaded native item script lost its owner or state: {script}')
+        for profile in profiles:
+            initialized = marker_fields(log(profile), 'NATIVE_ROSTER_WORLD_PASS stage=initialized')
+            if any(initialized.get(field) != '1' for field in (
+                    'native_depth_boundary_accepted', 'excessive_native_depth_rejected', 'native_actor_scripts_bound')):
+                raise RuntimeError(f'native inventory or actor-script identity guard lacks proof: {initialized}')
         print(f'NATIVE_MULTIPLAYER_ROSTER_{wave.upper()}_WAVE_PASS players={players} '
               f'tls_processes={players} digest={digests[0]} guest_rules=0', flush=True)
         return digests[0], saved_player_states(log(profiles[0]), wave, players)
@@ -284,22 +421,53 @@ def main():
     parser.add_argument('--players', type=int, choices=(3, 4), default=4)
     parser.add_argument('--port', type=int, default=64620)
     parser.add_argument('--travel', action='store_true')
+    parser.add_argument('--real-item-script', action='store_true',
+                        help='retain the stock STIMPACK program on the nested travel item across save/load')
+    parser.add_argument('--load-profile-root', type=pathlib.Path,
+                        help='retry only the load wave of an existing fixture, retaining its save proofs')
     args = parser.parse_args()
-    if not 1024 <= args.port < 65535:
-        parser.error('port must leave room for a second session port between 1024 and 65535')
+    if args.real_item_script and not args.travel:
+        parser.error('--real-item-script requires --travel')
+    if not 1024 <= args.port <= (65533 if args.real_item_script else 65534):
+        parser.error('port must leave room for each session port between 1024 and 65535')
     if not args.binary.is_file():
         parser.error(f'missing binary: {args.binary}')
     for name in ('master.dat', 'critter.dat', 'fallout.cfg', 'data'):
         if not (args.data_root / name).exists():
             parser.error(f'missing installed game data: {args.data_root / name}')
-    root = pathlib.Path(tempfile.mkdtemp(prefix='fallout-native-roster-save-', dir='/var/tmp'))
+    root = args.load_profile_root
+    if root is None:
+        root = pathlib.Path(tempfile.mkdtemp(prefix='fallout-native-roster-save-', dir='/var/tmp'))
     print(root, flush=True)
-    profiles = prepare_profiles(root, args.binary.resolve(), args.data_root.resolve(), args.players)
-    save_digest, saved_states = run_wave(profiles, args.port, 'save', args.travel)
+    if args.load_profile_root is None:
+        profiles = prepare_profiles(root, args.binary.resolve(), args.data_root.resolve(), args.players)
+        save_digest, saved_states = run_wave(profiles, args.port, 'save', args.travel, args.real_item_script)
+        load_port = args.port + 1
+    else:
+        profiles = [root / f'player-{player_id}' for player_id in range(1, args.players + 1)]
+        if any(not profile.is_dir() or not (profile / 'save.log').is_file() for profile in profiles):
+            parser.error('existing fixture must contain every player profile and save-wave log')
+        save_text = (profiles[0] / 'save.log').read_text(errors='replace')
+        save_digest = marker_fields(save_text, 'MULTIPLAYER_ROSTER_SMOKE_PASS')['digest']
+        saved_states = saved_player_states(save_text, 'save', args.players)
+        for profile in profiles:
+            shutil.copy2(args.binary, profile / 'fallout-ce')
+        load_port = args.port
     saved = inspect_saved_slot(profiles[0], args.players)
+    if args.travel:
+        traveled_records = saved['native_records'][args.players]
+        bags = [record for record in traveled_records if record['pid'] == 211 and record['depth'] == 1]
+        nested_medicine = [record for record in traveled_records if record['pid'] == 40 and record['depth'] == 2]
+        if len(bags) != 1 or len(nested_medicine) != 1 or nested_medicine[0]['quantity'] != 1:
+            raise RuntimeError('travel fixture did not persist its remote nested bag/stimpak tree')
     print(f'NATIVE_MULTIPLAYER_ROSTER_DISK_PASS players={args.players} remote_objects={args.players - 1} '
-          f'sidecar_version=8 independent_blobs=1 save_dat_digest=1 path={saved["path"]}', flush=True)
-    load_digest, loaded_states = run_wave(profiles, args.port + 1, 'load', False)
+          f'sidecar_version=8 independent_blobs=1 save_dat_digest=1 '
+          f'native_objects={sum(map(len, saved["native_records"].values()))} '
+          f'unique_native_ids=1 exact_inventory_ownership=1 nested_inventory_saved={int(args.travel)} '
+          f'path={saved["path"]}', flush=True)
+    if args.real_item_script and nested_medicine[0]['sid'] == -1:
+        raise RuntimeError('real item script was omitted from the saved native tree')
+    load_digest, loaded_states = run_wave(profiles, load_port, 'load', False, args.real_item_script)
     for player_id in range(2, args.players + 1):
         if saved_states[player_id] != loaded_states[player_id]:
             raise RuntimeError(f'player {player_id} native inventory/health/timer changed across save/load: '
@@ -307,6 +475,8 @@ def main():
     loaded = inspect_saved_slot(profiles[0], args.players)
     if saved['bytes'] != loaded['bytes']:
         raise RuntimeError('loading changed the published saved-slot sidecar')
+    if args.real_item_script:
+        probe_corrupt_item_script(profiles, load_port + 1, saved, nested_medicine[0])
     print(f'NATIVE_MULTIPLAYER_ROSTER_SAVE_LOAD_PASS players={args.players} '
           f'tls_processes={args.players * 2} remote_objects={args.players - 1} '
           f'save_digest={save_digest} load_digest={load_digest} exact_player_states=1 '

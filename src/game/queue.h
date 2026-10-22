@@ -129,6 +129,7 @@ int queue_add_player_explosion(int delay, Object* owner, int playerId, bool prem
 int queue_remove(Object* owner);
 int queue_remove_this(Object* owner, int eventType);
 bool queue_find(Object* owner, int eventType);
+bool queue_owner_id_is_resolved(int objectId);
 int queue_process();
 void queue_clear();
 void queue_clear_type(int eventType, QueueEventHandler* fn);

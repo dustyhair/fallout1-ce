@@ -250,6 +250,14 @@ int queue_exit()
 }
 
 // 0x490688
+bool queue_owner_id_is_resolved(int objectId)
+{
+    for (QueueListNode* node = queue; node != nullptr; node = node->next) {
+        if (node->savedOwnerId == objectId && node->owner == nullptr) return false;
+    }
+    return true;
+}
+
 int queue_load(DB_FILE* stream)
 {
     int count;

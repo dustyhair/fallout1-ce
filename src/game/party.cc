@@ -85,10 +85,11 @@ int partyMemberAdd(Object* object)
 
     if (partyMemberCount == 0 && multiplayer::networkWorldActive()) {
         // Preserve the native player slot without converting a human actor's
-        // object/script identity to the NPC party-ID scheme.
+        // object/script identity to the NPC party-ID scheme. Each process has
+        // its own native player, including replicas assigned players 3 and 4.
+        if (obj_dude == nullptr) return -1;
         partyMemberList[0] = {};
-        partyMemberList[0].object = multiplayer::networkWorldPlayerActor(
-            multiplayer::networkWorldReplicaSessionActive() ? multiplayer::kGuestPlayerId : multiplayer::kHostPlayerId);
+        partyMemberList[0].object = obj_dude;
         partyMemberCount = 1;
     }
 
@@ -609,6 +610,54 @@ static int partyMemberNewObjIDRecurseFind(Object* obj, int objectId)
 }
 
 // 0x485BEC
+int partyMemberValidateInventoriesForMapLoad(const std::vector<Object*>& owners)
+{
+    std::unordered_set<Object*> objects;
+    std::unordered_set<int> scripts;
+    auto validate = [&](auto&& self, Object* object) -> bool {
+        if (object == nullptr || !objects.insert(object).second) return false;
+        const Inventory& inventory = object->data.inventory;
+        if (inventory.length < 0 || inventory.capacity < inventory.length
+            || (inventory.length > 0 && inventory.items == nullptr)) return false;
+        if (object->sid != -1) {
+            Script* script = nullptr;
+            if (SID_TYPE(object->sid) != SCRIPT_TYPE_ITEM || !scripts.insert(object->sid).second
+                || scr_ptr(object->sid, &script) != 0 || script == nullptr
+                || script->owner != object || script->scr_oid != object->id
+                || script->scr_num_local_vars < 0 || script->scr_local_var_offset < -1
+                || (script->scr_local_var_offset != -1
+                    && (script->scr_local_var_offset > num_map_local_vars
+                        || script->scr_num_local_vars > num_map_local_vars - script->scr_local_var_offset))) return false;
+        }
+        for (int index = 0; index < inventory.length; ++index) {
+            if (inventory.items[index].quantity <= 0 || !self(self, inventory.items[index].item)) return false;
+        }
+        return true;
+    };
+    for (Object* owner : owners) {
+        if (owner == nullptr || owner->data.inventory.length < 0
+            || (owner->data.inventory.length > 0 && owner->data.inventory.items == nullptr)) return -1;
+        for (int index = 0; index < owner->data.inventory.length; ++index) {
+            if (!validate(validate, owner->data.inventory.items[index].item)) return -1;
+        }
+    }
+    return 0;
+}
+
+int partyMemberPrepInventoriesForMapLoad(const std::vector<Object*>& owners)
+{
+    if (partyMemberValidateInventoriesForMapLoad(owners) != 0) return -1;
+    // These are the same item/script copies that the native party load path
+    // already restores. It does not change the owners' AI party membership.
+    for (Object* owner : owners) {
+        partyMemberItemSaveAll(owner);
+        for (int index = 0; index < owner->data.inventory.length; ++index) {
+            partyMemberPrepItemSave(owner->data.inventory.items[index].item);
+        }
+    }
+    return 0;
+}
+
 int partyMemberPrepItemSaveAll()
 {
     int partyMemberIndex;

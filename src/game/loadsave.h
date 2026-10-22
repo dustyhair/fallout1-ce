@@ -27,6 +27,9 @@ bool MultiplayerRecoverySaveExists();
 bool SaveMultiplayerRecoveryGame();
 bool LoadMultiplayerRecoveryGame();
 bool SaveMultiplayerGameSlot(int slot);
+// Native smoke fixture: refuse an injected ID collision without changing a
+// published slot, live object forest, scripts, or event queue.
+bool TestMultiplayerSaveIdentityConservation(int slot);
 bool LoadMultiplayerGameSlot(int slot);
 int isLoadingGame();
 void KillOldMaps();

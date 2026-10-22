@@ -4,6 +4,8 @@
 #include "game/object_types.h"
 #include "plib/db/db.h"
 
+#include <vector>
+
 namespace fallout {
 
 int partyMemberAdd(Object* object);
@@ -21,6 +23,11 @@ Object* partyMemberFindObjFromPid(int pid);
 bool isPartyMember(Object* object);
 int getPartyMemberCount();
 int partyMemberPrepItemSaveAll();
+// Validate before any native map-exit effect mutates actors or carried items.
+int partyMemberValidateInventoriesForMapLoad(const std::vector<Object*>& owners);
+// Preserve inventory scripts through the normal native map-load recovery,
+// without registering the owners as AI party members.
+int partyMemberPrepInventoriesForMapLoad(const std::vector<Object*>& owners);
 
 } // namespace fallout
 

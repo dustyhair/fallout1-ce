@@ -1568,6 +1568,13 @@ static void SaveDirectoryPath(char* path, bool relative, bool trailingSeparator)
 static int SaveSlot()
 {
     if (!multiplayer::networkRuntimeSaveAllowed()) return -1;
+    // Reject an ambiguous native graph before touching the current slot,
+    // backups, rollback record, cursor, or background audio state.
+    if (multiplayer::networkRuntimeHostWorldActive()
+        && !multiplayer::networkWorldValidateNativeSaveIdentities()) {
+        fprintf(stderr, "Multiplayer save preflight failed: native object identities are ambiguous.\n");
+        return -1;
+    }
     ls_error_code = 0;
     map_backup_count = -1;
     gmouse_set_cursor(MOUSE_CURSOR_WAIT_PLANET);
@@ -3489,6 +3496,13 @@ static bool SaveMultiplayerGameToDirectory(bool recovery, int slot)
         || multiplayer::networkWorldStory().active) {
         return false;
     }
+    // SaveSlot also checks UI callers. Check this entry point before taking
+    // a thumbnail or ending native combat, so a rejected graph changes no
+    // gameplay or save UI state.
+    if (!multiplayer::networkWorldValidateNativeSaveIdentities()) {
+        fprintf(stderr, "Multiplayer save preflight failed: native object identities are ambiguous.\n");
+        return false;
+    }
     if (!config_get_string(&game_config, GAME_CONFIG_SYSTEM_KEY,
             GAME_CONFIG_MASTER_PATCHES_KEY, &patches)) {
         patches = emgpath;
@@ -3536,6 +3550,158 @@ bool SaveMultiplayerRecoveryGame()
 bool SaveMultiplayerGameSlot(int slot)
 {
     return SaveMultiplayerGameToDirectory(false, slot);
+}
+
+bool TestMultiplayerSaveIdentityConservation(int slot)
+{
+    if (slot < 0 || slot >= 10 || !multiplayer::networkRuntimeHostWorldActive()
+        || !multiplayer::networkRuntimeSaveAllowed()
+        || !multiplayer::networkWorldValidateNativeSaveIdentities()) return false;
+
+    struct NativeState {
+        Object* object;
+        std::vector<std::uint8_t> bytes;
+        std::vector<std::pair<Object*, int>> inventory;
+        Script* script;
+        Object* scriptOwner;
+        int scriptObjectId;
+    };
+    std::vector<NativeState> forest;
+    std::unordered_set<Object*> visited;
+    auto capture = [&](auto&& self, Object* object, std::size_t depth) -> bool {
+        if (object == nullptr || depth > 64 || forest.size() >= 32768
+            || !visited.insert(object).second) return false;
+        const Inventory& inventory = object->data.inventory;
+        if (inventory.length < 0 || inventory.capacity < inventory.length
+            || (inventory.length > 0 && inventory.items == nullptr)) return false;
+        NativeState state { object, std::vector<std::uint8_t>(sizeof(Object)), {}, nullptr, nullptr, -1 };
+        memcpy(state.bytes.data(), object, sizeof(Object));
+        if (object->sid != -1) {
+            if (scr_ptr(object->sid, &state.script) != 0 || state.script == nullptr) return false;
+            state.scriptOwner = state.script->owner;
+            state.scriptObjectId = state.script->scr_oid;
+        }
+        for (int index = 0; index < inventory.length; ++index) {
+            state.inventory.emplace_back(inventory.items[index].item, inventory.items[index].quantity);
+        }
+        forest.push_back(std::move(state));
+        for (int index = 0; index < inventory.length; ++index) {
+            if (!self(self, inventory.items[index].item, depth + 1)) return false;
+        }
+        return true;
+    };
+    std::vector<Object*> roots;
+    std::unordered_set<Object*> rootPointers;
+    for (Object* object = obj_find_first(); object != nullptr; object = obj_find_next()) {
+        // Cursor/map-script proxies are implementation helpers. QuickSnapShot
+        // legitimately updates them while the real native forest stays fixed.
+        if (object->pid != -1 && rootPointers.insert(object).second) roots.push_back(object);
+    }
+    for (Object* root : roots) if (!capture(capture, root, 0)) return false;
+    if (obj_dude == nullptr || visited.count(obj_dude) == 0) return false;
+
+    Object* injected = nullptr;
+    for (multiplayer::PlayerId playerId : multiplayer::networkWorldPlayerIds()) {
+        if (playerId == multiplayer::kHostPlayerId) continue;
+        Object* actor = multiplayer::networkWorldPlayerActor(playerId);
+        if (actor != nullptr && actor->data.inventory.length > 0) {
+            injected = actor->data.inventory.items[0].item;
+            break;
+        }
+    }
+    if (injected == nullptr || injected == obj_dude || visited.count(injected) == 0) return false;
+
+    auto readPublished = [&](std::vector<std::uint8_t>& save, std::vector<std::uint8_t>& sidecar) {
+        const int priorSlot = slot_cursor;
+        const bool priorRecovery = recovery_slot_active;
+        slot_cursor = slot;
+        recovery_slot_active = false;
+        char path[COMPAT_MAX_PATH];
+        SaveDirectoryPath(path, true, true);
+        strcat(path, "SAVE.DAT");
+        bool valid = ReadSaveFile(path, 64 * 1024 * 1024, save);
+        MultiplayerSidecarPath(path, "MULTI.DAT", true);
+        valid = ReadSaveFile(path, multiplayer::kMultiplayerSaveMaximumSize, sidecar) && valid;
+        slot_cursor = priorSlot;
+        recovery_slot_active = priorRecovery;
+        return valid;
+    };
+    std::vector<std::uint8_t> beforeSave, beforeSidecar;
+    std::vector<QueueEventState> beforeQueue;
+    if (!readPublished(beforeSave, beforeSidecar) || !queue_capture_state(beforeQueue)) return false;
+
+    const int priorCursor = gmouse_get_cursor();
+    struct RestoreCursor {
+        int cursor;
+        ~RestoreCursor() { gmouse_set_cursor(cursor); }
+    } restoreCursor { priorCursor };
+    // Use a non-default cursor so an unconditional reset to ARROW is visible.
+    if (gmouse_set_cursor(MOUSE_CURSOR_PLUS) != 0) return false;
+    const int expectedCursor = gmouse_get_cursor();
+    const int expectedSlot = slot_cursor;
+    const bool expectedRecovery = recovery_slot_active;
+    const bool expectedSuppression = suppress_save_confirmation;
+    const int expectedError = ls_error_code;
+    const int expectedBackupCount = map_backup_count;
+    unsigned char* expectedSnapshot = snapshot;
+    unsigned char* expectedThumbnail = thumbnail_image[1];
+    LoadSaveSlotData expectedData = LSData[slot];
+    bool saved;
+    {
+        struct RestoreId {
+            Object* object;
+            int id;
+            ~RestoreId() { object->id = id; }
+        } restore { injected, injected->id };
+        injected->id = obj_dude->id;
+        saved = SaveMultiplayerGameSlot(slot);
+    }
+    std::vector<std::uint8_t> afterSave, afterSidecar;
+    std::vector<QueueEventState> afterQueue;
+    if (saved || gmouse_get_cursor() != expectedCursor
+        || slot_cursor != expectedSlot || recovery_slot_active != expectedRecovery
+        || suppress_save_confirmation != expectedSuppression
+        || ls_error_code != expectedError || map_backup_count != expectedBackupCount
+        || snapshot != expectedSnapshot || thumbnail_image[1] != expectedThumbnail
+        || memcmp(&LSData[slot], &expectedData, sizeof(expectedData)) != 0
+        || !readPublished(afterSave, afterSidecar)
+        || beforeSave != afterSave || beforeSidecar != afterSidecar
+        || !queue_capture_state(afterQueue) || beforeQueue.size() != afterQueue.size()) return false;
+    for (std::size_t index = 0; index < beforeQueue.size(); ++index) {
+        const auto& before = beforeQueue[index];
+        const auto& after = afterQueue[index];
+        if (before.time != after.time || before.eventType != after.eventType || before.owner != after.owner
+            || before.payloadCount != after.payloadCount || before.payload != after.payload) return false;
+    }
+    std::unordered_set<Object*> afterVisited;
+    for (Object* object = obj_find_first(); object != nullptr; object = obj_find_next()) {
+        if (object->pid != -1) afterVisited.insert(object);
+    }
+    if (afterVisited.size() != roots.size()) return false;
+    for (Object* root : roots) if (afterVisited.count(root) == 0) return false;
+    for (const NativeState& state : forest) {
+        if (memcmp(state.bytes.data(), state.object, sizeof(Object)) != 0) {
+            const auto* current = reinterpret_cast<const std::uint8_t*>(state.object);
+            std::size_t offset = 0;
+            while (offset < state.bytes.size() && state.bytes[offset] == current[offset]) ++offset;
+            fprintf(stderr, "Multiplayer save identity conservation failed: object=%d pid=%d offset=%zu before=%u after=%u.\n",
+                state.object->id, state.object->pid, offset, state.bytes[offset], current[offset]);
+            return false;
+        }
+        const Inventory& inventory = state.object->data.inventory;
+        for (int index = 0; index < inventory.length; ++index) {
+            if (inventory.items[index].item != state.inventory[index].first
+                || inventory.items[index].quantity != state.inventory[index].second) return false;
+        }
+        if (state.script != nullptr) {
+            Script* script = nullptr;
+            if (scr_ptr(state.object->sid, &script) != 0 || script != state.script
+                || script->owner != state.scriptOwner || script->scr_oid != state.scriptObjectId) return false;
+        }
+    }
+    if (!multiplayer::networkWorldValidateNativeSaveIdentities()) return false;
+    fprintf(stderr, "NATIVE_ROSTER_SAVE_IDENTITY_REJECT_PASS slot=%d files_unchanged=1 native_forest_unchanged=1 queue_unchanged=1 script_bindings_unchanged=1 cursor_unchanged=1 save_context_unchanged=1\n", slot);
+    return true;
 }
 
 static bool LoadMultiplayerGameFromDirectory(bool recovery, int slot)

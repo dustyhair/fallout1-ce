@@ -17,7 +17,7 @@ def data_path(data_root, name):
     return exact if exact.exists() else data_root / name.upper()
 
 
-def run_fixture(binary, data_root, players, port, travel, root, reconnect=False, combat=False, rest=False, story=False):
+def run_fixture(binary, data_root, players, port, travel, root, reconnect=False, combat=False, rest=False, story=False, trade=False, rewards=False, encounter=False, companions=False):
     processes = []
     env = dict(os.environ, TMPDIR='/var/tmp', SDL_AUDIODRIVER='dummy',
                SDL_RENDER_DRIVER='software')
@@ -66,6 +66,14 @@ def run_fixture(binary, data_root, players, port, travel, root, reconnect=False,
                 command.append('--multiplayer-smoke-roster-combat')
             if rest:
                 command.append('--multiplayer-smoke-roster-rest')
+            if trade:
+                command.append('--multiplayer-smoke-roster-trade')
+            if rewards:
+                command.append('--multiplayer-smoke-roster-rewards')
+            if encounter:
+                command.append('--multiplayer-smoke-roster-encounter')
+            if companions:
+                command.append('--multiplayer-smoke-roster-companions')
             if story:
                 command.extend(['--multiplayer-smoke-native-story', f'--agent-command-file={directory}/commands'])
                 if player_id == players:
@@ -118,7 +126,8 @@ def run_fixture(binary, data_root, players, port, travel, root, reconnect=False,
             native = dict(re.findall(r'(\w+)=(\d+)', initialized[-1]))
             if native.get('players') != str(players) or native.get('actors') != str(players):
                 raise RuntimeError(f'{directory.name} native roster was incomplete: {native}')
-            for invariant in ('obj_dude_identity', 'human_ai_excluded', 'canonical_placements', 'unknown_roster_rejected'):
+            for invariant in ('obj_dude_identity', 'human_ai_excluded', 'canonical_placements', 'unknown_roster_rejected',
+                              'native_ids_unique', 'duplicate_native_id_rejected'):
                 if native.get(invariant) != '1':
                     raise RuntimeError(f'{directory.name} lacks {invariant} proof')
             results = re.findall(r'MULTIPLAYER_ROSTER_SMOKE_PASS[^\n]*', text)
@@ -163,6 +172,53 @@ def run_fixture(binary, data_root, players, port, travel, root, reconnect=False,
                     raise RuntimeError('host omitted resolver-scoped movie/reconnect barrier proof')
                 if player_id == players and 'NATIVE_STORY_RECONNECT_REQUEST revision=1' not in text:
                     raise RuntimeError('last player omitted its movie-completion reconnect')
+            if trade:
+                trades = re.findall(rf'NATIVE_ROSTER_TRADE_PASS player={player_id}\b[^\n]*', text)
+                if not trades:
+                    raise RuntimeError(f'player {player_id} omitted native trade conservation proof')
+                trade_state = dict(re.findall(r'(\w+)=(\d+)', trades[-1]))
+                expected_results = 0 if player_id == 1 else 2 if player_id == 4 else 3
+                expected_values = {'first': 3, 'second': 4, 'caps3': 13, 'caps4': 7,
+                                   'items3': 4, 'items4': 2, 'caps_conserved': 20,
+                                   'items_conserved': 6, 'targeted_results': expected_results}
+                for name, value in expected_values.items():
+                    if trade_state.get(name) != str(value):
+                        raise RuntimeError(f'player {player_id} trade diverged at {name}: {trade_state}')
+                for invariant in ('observers_unchanged', 'authenticated_streams', 'native_executor'):
+                    if trade_state.get(invariant) != '1':
+                        raise RuntimeError(f'player {player_id} trade lacks {invariant} proof')
+                receipts = re.findall(rf'NATIVE_ROSTER_TRADE_RESULT player={player_id}\b[^\n]*', text)
+                if len(receipts) != expected_results:
+                    raise RuntimeError(f'player {player_id} received the wrong number of targeted trade results')
+                if player_id == 1:
+                    if 'NATIVE_ROSTER_TRADE_OBSERVERS_PASS players=1,2 rejections=6 revision_held=1 offers_held=1 confirmations_held=1' not in text:
+                        raise RuntimeError('host omitted foreign trade rejection proof')
+                    outcomes = re.findall(r'NATIVE_ROSTER_TRADE_COMMAND[^\n]*', text)
+                    for owner, accepted, expected_count in ((1, 0, 3), (2, 0, 3), (3, 1, 3), (4, 1, 2)):
+                        count = sum(f'player={owner} ' in outcome and f'accepted={accepted} ' in outcome for outcome in outcomes)
+                        if count != expected_count:
+                            raise RuntimeError(f'host omitted player {owner} authenticated executor outcomes: {outcomes}')
+            if rewards:
+                awards = re.findall(rf'NATIVE_ROSTER_REWARD_PASS player={player_id}\b[^\n]*', text)
+                if len(awards) != 1:
+                    raise RuntimeError(f'player {player_id} omitted native party reward proof')
+                reward_state = dict(re.findall(r'(\w+)=(\d+)', awards[0]))
+                for name, value in {'players': 4, 'awards': 2, 'amount_each': 1226,
+                                    'party_xp_total': 4904, 'native_level': 2,
+                                    'skill_points': 15, 'full_reward_policy': 1,
+                                    'replicated_events': 2,
+                                    'guest_award_ignored': int(player_id != 1)}.items():
+                    if reward_state.get(name) != str(value):
+                        raise RuntimeError(f'player {player_id} native party reward diverged at {name}: {reward_state}')
+                builds = re.findall(rf'NATIVE_ROSTER_REWARD_BUILD observer={player_id}\b[^\n]*', text)
+                if len(builds) != 4 or {int(dict(re.findall(r'(\w+)=(\d+)', build))['player']) for build in builds} != {1, 2, 3, 4}:
+                    raise RuntimeError(f'player {player_id} omitted one native progression context')
+                events = re.findall(rf'NATIVE_ROSTER_REWARD_EVENT player={player_id}\b[^\n]*', text)
+                amounts = [int(dict(re.findall(r'(\w+)=(\d+)', event))['amount']) for event in events]
+                if amounts != [1101, 125] or any('valid=1' not in event or 'recipients=4' not in event for event in events):
+                    raise RuntimeError(f'player {player_id} party reward attribution diverged: {events}')
+                if player_id != 1 and not re.search(rf'NATIVE_ROSTER_REWARD_REPLICA_PASS player={player_id}\b[^\n]*all_builds_unchanged=1 party_entry_point=1', text):
+                    raise RuntimeError(f'player {player_id} omitted native guest award suppression')
             if combat and player_id == 1:
                 rounds = re.findall(r'NATIVE_ROSTER_COMBAT_PASS[^\n]*', text)
                 if not rounds:
@@ -174,6 +230,52 @@ def run_fixture(binary, data_root, players, port, travel, root, reconnect=False,
                                   'native_state_restored', 'obj_dude_identity', 'executor_fixture'):
                     if round_state.get(invariant) != '1':
                         raise RuntimeError(f'combat lacks {invariant} proof')
+            if encounter:
+                encounters = re.findall(rf'NATIVE_ROSTER_ENCOUNTER_PASS player={player_id}\b[^\n]*', text)
+                if len(encounters) != 1:
+                    raise RuntimeError(f'player {player_id} omitted native encounter proof')
+                encounter_state = dict(re.findall(r'(\w+)=(\d+)', encounters[0]))
+                expected = {'players': 4, 'canonical_initiative': 1, 'bounded_exit': 1,
+                            'targeted_results': 0 if player_id == 1 else 2}
+                expected.update({'native_loop': 1, 'attacks': 4, 'turn_completions': 4, 'ai_turn_seen': 1}
+                                if player_id == 1 else {'replicated_attacks': 4, 'replica_only': 1})
+                for name, value in expected.items():
+                    if encounter_state.get(name) != str(value):
+                        raise RuntimeError(f'player {player_id} encounter diverged at {name}: {encounter_state}')
+                if not re.search(rf'NATIVE_ROSTER_ENCOUNTER_INITIATIVE player={player_id}\b[^\n]*native_npc=1 canonical_actors=1', text):
+                    raise RuntimeError(f'player {player_id} omitted actual native NPC initiative')
+                turns = re.findall(rf'NATIVE_ROSTER_ENCOUNTER_TURN player={player_id}\b[^\n]*', text)
+                expected_ap = 5 + (4 + player_id) // 2
+                if len(turns) != 1 or dict(re.findall(r'(\w+)=(\d+)', turns[0])).get('initial_ap') != str(expected_ap):
+                    raise RuntimeError(f'player {player_id} native encounter used another character\'s AP: {turns}')
+                if player_id == 1:
+                    outcomes = re.findall(r'NATIVE_ROSTER_ENCOUNTER_COMMAND[^\n]*', text)
+                    for owner in range(1, 5):
+                        for action in (0, 1):
+                            matches = [outcome for outcome in outcomes
+                                       if f'player={owner} ' in outcome and f'attack={action} ' in outcome]
+                            expected_remaining_ap = 5 + (4 + owner) // 2 - 3
+                            if (len(matches) != 1 or 'accepted=1' not in matches[0]
+                                    or dict(re.findall(r'(\w+)=(\d+)', matches[0])).get('ap') != str(expected_remaining_ap)):
+                                raise RuntimeError(f'player {owner} native encounter command diverged: {matches}')
+                    if int(result.get('attacks', 0)) < 4 or int(result.get('rng', 0)) == 0:
+                        raise RuntimeError('native host omitted real attack or RNG execution')
+                else:
+                    receipts = re.findall(rf'NATIVE_ROSTER_ENCOUNTER_RESULT player={player_id}\b[^\n]*', text)
+                    attacks = re.findall(rf'NATIVE_ROSTER_ENCOUNTER_ATTACK observer={player_id}\b[^\n]*', text)
+                    owners = {int(dict(re.findall(r'(\w+)=(\d+)', attack))['player']) for attack in attacks}
+                    if len(receipts) != 2 or any('accepted=1' not in receipt for receipt in receipts) or owners != {1, 2, 3, 4}:
+                        raise RuntimeError(f'player {player_id} omitted authenticated attack receipts or replicated owners')
+            if companions:
+                members = re.findall(rf'NATIVE_ROSTER_COMPANION_PASS player={player_id}\b[^\n]*', text)
+                if len(members) != 1:
+                    raise RuntimeError(f'player {player_id} omitted first-companion initialization proof')
+                member_state = dict(re.findall(r'(\w+)=(\d+)', members[0]))
+                for name, value in {'players': 4, 'first_companion': 1, 'empty_native_party_load': 1,
+                                    'native_local_leader': 1, 'human_ids_preserved': 1,
+                                    'human_scripts_preserved': 1, 'replica_membership': int(player_id != 1)}.items():
+                    if member_state.get(name) != str(value):
+                        raise RuntimeError(f'player {player_id} first-companion identity diverged at {name}: {member_state}')
             if reconnect and player_id == 1:
                 if not re.search(rf'MULTIPLAYER_ROSTER_RECONNECTED player={players}\b', text):
                     raise RuntimeError('host did not authenticate the disconnected roster member')
@@ -191,13 +293,15 @@ def run_fixture(binary, data_root, players, port, travel, root, reconnect=False,
                     raise RuntimeError('host omitted native roster travel proof')
                 arrival = dict(re.findall(r'(\w+)=(\d+)', arrivals[-1]))
                 for invariant in ('native_load', 'actor_ids_preserved', 'inventory_preserved',
-                                  'remote_timers_preserved', 'obj_dude_identity'):
+                                  'remote_timers_preserved', 'obj_dude_identity', 'native_ids_unique',
+                                  'nested_script_owner_preserved', 'nested_script_locals_preserved',
+                                  'nested_timer_exit_applied', 'synthetic_script_metadata'):
                     if arrival.get(invariant) != '1':
                         raise RuntimeError(f'host travel lacks {invariant} proof')
         if len(set(digests)) != 1 or seen_players != set(range(1, players + 1)):
             raise RuntimeError(f'native roster identities or digests did not converge: {seen_players}, {digests}')
         print(f'NATIVE_MULTIPLAYER_ROSTER_PASS players={players} tls_processes={len(processes)} '
-              f'travel={int(travel)} reconnect={int(reconnect)} combat={int(combat)} rest={int(rest)} story={int(story)} digest={digests[0]} guest_rules=0 root={root}', flush=True)
+              f'travel={int(travel)} reconnect={int(reconnect)} combat={int(combat)} rest={int(rest)} story={int(story)} trade={int(trade)} rewards={int(rewards)} encounter={int(encounter)} companions={int(companions)} digest={digests[0]} guest_rules=0 root={root}', flush=True)
     finally:
         for _, _, process in processes:
             if process.poll() is None:
@@ -222,8 +326,14 @@ def main():
     parser.add_argument('--reconnect', action='store_true')
     parser.add_argument('--combat', action='store_true')
     parser.add_argument('--rest', action='store_true')
+    parser.add_argument('--trade', action='store_true', help='Trade partial stacks and caps between players 3 and 4, rejecting foreign observer commands.')
+    parser.add_argument('--rewards', action='store_true', help='Publish native party XP awards, level all four characters, and reject guest awards.')
+    parser.add_argument('--encounter', action='store_true', help='Run a bounded real native encounter with one authenticated attack and end turn from each of four players.')
+    parser.add_argument('--companions', action='store_true', help='Apply first native companion membership on all four processes after restoring an empty native party.')
     parser.add_argument('--story', action='store_true', help='Run one real movie inside a held resolver scope and reconnect the last player before its completion ACK.')
     args = parser.parse_args()
+    if (args.trade or args.rewards or args.encounter or args.companions) and args.players != 4:
+        parser.error('--trade, --rewards, --encounter and --companions require --players 4')
     if not 1024 <= args.port <= 65535:
         parser.error('port must be between 1024 and 65535')
     for name in ('master.dat', 'critter.dat', 'fallout.cfg', 'data'):
@@ -233,7 +343,7 @@ def main():
     print(root, flush=True)
     pinned = root / 'fallout-ce-fixture'
     shutil.copy2(args.binary.resolve(), pinned)
-    run_fixture(pinned, args.data_root.resolve(), args.players, args.port, args.travel, root, args.reconnect, args.combat, args.rest, args.story)
+    run_fixture(pinned, args.data_root.resolve(), args.players, args.port, args.travel, root, args.reconnect, args.combat, args.rest, args.story, args.trade, args.rewards, args.encounter, args.companions)
 
 
 if __name__ == '__main__':

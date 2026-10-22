@@ -161,6 +161,14 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
     target_link_libraries(fallout-native-save-sidecar-test PRIVATE fallout-multiplayer-core)
     add_test(NAME native-save-sidecar COMMAND fallout-native-save-sidecar-test)
 
+    find_package(Python3 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME native-save-disk-inspector
+            COMMAND "${Python3_EXECUTABLE}" -m unittest discover
+                -s "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests"
+                -p test_native_multiplayer_roster_save.py)
+    endif()
+
     if(UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         add_executable(fallout-detached-object-test tests/detached_object_test.cc src/game/object.cc)
         target_include_directories(fallout-detached-object-test PRIVATE src)
@@ -168,6 +176,20 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         target_compile_options(fallout-detached-object-test PRIVATE -ffunction-sections -fdata-sections)
         target_link_options(fallout-detached-object-test PRIVATE -Wl,--gc-sections)
         add_test(NAME detached-object COMMAND fallout-detached-object-test)
+
+        add_executable(fallout-native-roster-midnight-test tests/native_roster_midnight_test.cc)
+        target_include_directories(fallout-native-roster-midnight-test PRIVATE src)
+        target_link_libraries(fallout-native-roster-midnight-test PRIVATE SDL2::SDL2)
+        target_compile_options(fallout-native-roster-midnight-test PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(fallout-native-roster-midnight-test PRIVATE -Wl,--gc-sections)
+        add_test(NAME native-roster-midnight COMMAND fallout-native-roster-midnight-test)
+
+        add_executable(fallout-native-party-local-leader-test tests/native_party_local_leader_test.cc)
+        target_include_directories(fallout-native-party-local-leader-test PRIVATE src)
+        target_link_libraries(fallout-native-party-local-leader-test PRIVATE SDL2::SDL2)
+        target_compile_options(fallout-native-party-local-leader-test PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(fallout-native-party-local-leader-test PRIVATE -Wl,--gc-sections)
+        add_test(NAME native-party-local-leader COMMAND fallout-native-party-local-leader-test)
     endif()
 
     if(FALLOUT_ENABLE_MULTIPLAYER)
@@ -199,6 +221,14 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         target_link_libraries(fallout-network-lobby-roster-test PRIVATE fallout-multiplayer-core)
         add_test(NAME network-lobby-roster COMMAND fallout-network-lobby-roster-test)
         set_tests_properties(network-lobby-roster PROPERTIES TIMEOUT 45)
+
+        if(Python3_Interpreter_FOUND AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            add_test(NAME native-map-exit-preflight
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_map_exit_preflight.py"
+                    "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(native-map-exit-preflight PROPERTIES TIMEOUT 240)
+        endif()
     endif()
 endif()
 

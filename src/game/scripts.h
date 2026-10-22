@@ -143,6 +143,7 @@ int gtime_q_add();
 int gtime_q_process(Object* obj, void* data);
 int scr_map_q_process(Object* obj, void* data);
 int new_obj_id();
+bool scr_object_id_can_change(const Object* object);
 int scr_find_sid_from_program(Program* program);
 Object* scr_find_obj_from_program(Program* program);
 int scr_set_objs(int sid, Object* source, Object* target);

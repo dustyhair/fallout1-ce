@@ -79,6 +79,7 @@
 
 namespace fallout {
 namespace multiplayer {
+static bool tickRosterEncounterSmoke();
 namespace {
 
 NetworkLaunchOptions launchOptions;
@@ -95,10 +96,81 @@ bool smokeRosterSave = false;
 bool smokeRosterReconnect = false;
 bool smokeRosterCombat = false;
 bool smokeRosterRest = false;
+bool smokeRosterTrade = false;
+bool smokeRosterRewards = false;
+bool smokeRosterEncounter = false;
+bool smokeRosterCompanions = false;
 int smokeRosterSavedSlot = -1;
 std::vector<CharacterCreationSheet> rosterSheets;
 std::vector<PlayerId> rosterSmokeFacedPlayers;
 std::vector<PlayerId> rosterSmokeReconnectedPlayers;
+struct RosterTradeSmokeResult {
+    CommandSequence sequence;
+    DirectTradeAction action;
+    CommandStatus expected;
+    bool received = false;
+};
+struct RosterTradeSmokeState {
+    bool prepared = false;
+    bool published = false;
+    bool began = false;
+    bool offered = false;
+    bool confirmed = false;
+    bool observerSubmitted = false;
+    bool observerReported = false;
+    bool observersReady = false;
+    bool offersAllowed = false;
+    bool completed = false;
+    bool failed = false;
+    std::array<unsigned, 5> accepted {};
+    std::array<unsigned, 5> rejected {};
+    std::array<unsigned, 5> rejectionActions {};
+    std::array<std::uint64_t, 2> observerInventories {};
+    std::array<int, 2> observerCaps {};
+    std::vector<RosterTradeSmokeResult> results;
+};
+RosterTradeSmokeState rosterTradeSmoke;
+struct RosterRewardSmokeState {
+    bool replicaChecked = false;
+    bool baselineCaptured = false;
+    bool completed = false;
+    bool failed = false;
+    unsigned awardsIssued = 0;
+    unsigned eventsSeen = 0;
+    int eventAmount = 0;
+    std::array<bool, 5> replicasReady {};
+    std::array<int, 5> initialHitPointBonus {};
+};
+RosterRewardSmokeState rosterRewardSmoke;
+struct RosterEncounterSmokeState {
+    bool started = false;
+    bool running = false;
+    bool submitting = false;
+    bool sawCombat = false;
+    bool initiativeChecked = false;
+    bool aiTurnSeen = false;
+    bool completed = false;
+    bool failed = false;
+    std::uint64_t submittedTurn = 0;
+    std::chrono::steady_clock::time_point deadline {};
+    std::array<unsigned, 5> attacks {};
+    std::array<unsigned, 5> endTurns {};
+    std::array<unsigned, 5> observedAttacks {};
+    std::array<bool, 5> replicasCompleted {};
+    std::vector<CommandSequence> pendingResults;
+    unsigned resultsReceived = 0;
+};
+RosterEncounterSmokeState rosterEncounterSmoke;
+struct RosterCompanionSmokeState {
+    bool baselineCaptured = false;
+    bool prepared = false;
+    bool published = false;
+    bool completed = false;
+    std::array<int, 5> humanIds {};
+    std::array<int, 5> humanScripts {};
+    std::array<bool, 5> replicasCompleted {};
+};
+RosterCompanionSmokeState rosterCompanionSmoke;
 ReconnectTokenRegistry reconnectTokens;
 NetworkBootstrapState reportedState = NetworkBootstrapState::Disabled;
 std::optional<CharacterCreationSheet> pendingLocalSheet;
@@ -786,6 +858,21 @@ void presentGameChatMessage(const LobbyChatMessage& message, const char* directi
 void presentPendingGameChatMessages()
 {
     while (std::optional<LobbyChatMessage> message = lobby.takeChatMessage()) {
+        if (smokeRosterTrade) {
+            if (message->playerId == PlayerId { 2 } && message->text == "Trade observers are ready")
+                rosterTradeSmoke.observersReady = true;
+            if (message->playerId == kHostPlayerId && message->text == "Trade offers may proceed")
+                rosterTradeSmoke.offersAllowed = true;
+        }
+        if (smokeRosterRewards && message->playerId.value >= 2 && message->playerId.value <= 4
+            && message->text == "Party reward replicas are ready")
+            rosterRewardSmoke.replicasReady[message->playerId.value] = true;
+        if (smokeRosterEncounter && message->playerId.value >= 2 && message->playerId.value <= 4
+            && message->text == "Roster encounter replicas are complete")
+            rosterEncounterSmoke.replicasCompleted[message->playerId.value] = true;
+        if (smokeRosterCompanions && message->playerId.value >= 2 && message->playerId.value <= 4
+            && message->text == "Roster companion replicas are complete")
+            rosterCompanionSmoke.replicasCompleted[message->playerId.value] = true;
         presentGameChatMessage(*message, "incoming");
     }
 }
@@ -1682,8 +1769,71 @@ static void nativeWeaponAfter(const GameCommand& command, const AuthoritativeCom
         before.targetHp, target != nullptr ? critter_get_hits(target) : -1, before.otherHp, other != nullptr ? critter_get_hits(other) : -1);
 }
 
+void observeRosterRewardSmokeEvent(const PartyExperienceAwardedEvent& award)
+{
+    auto& smoke = rosterRewardSmoke;
+    const int expectedAmount = smoke.eventsSeen == 0 ? 1101 : 125;
+    const int expectedExperience = smoke.eventsSeen == 0 ? 1101 : 1226;
+    std::array<bool, 5> seen {};
+    auto hostActor = networkWorldFindEntity(networkWorldPlayerActor(kHostPlayerId));
+    bool valid = smoke.eventsSeen < 2 && award.amount == expectedAmount && award.players.size() == 4
+        && hostActor.has_value() && award.actorId == *hostActor;
+    for (const auto& result : award.players) {
+        const unsigned id = result.playerId.value;
+        auto actor = networkWorldFindEntity(networkWorldPlayerActor(result.playerId));
+        if (id < 1 || id > 4 || seen[id] || !actor.has_value() || result.actorId != *actor
+            || result.experience != expectedExperience || result.level != 2 || result.unspentSkillPoints != 15) {
+            valid = false;
+            continue;
+        }
+        seen[id] = true;
+    }
+    smoke.failed = smoke.failed || !valid;
+    ++smoke.eventsSeen;
+    smoke.eventAmount += award.amount;
+    std::fprintf(stderr, "NATIVE_ROSTER_REWARD_EVENT player=%u award=%u amount=%d recipients=%zu resulting_xp=%d valid=%d\n",
+        networkRuntimePresentedPlayerId().value, smoke.eventsSeen, award.amount,
+        award.players.size(), expectedExperience, valid);
+}
+
 void observeRosterSmokeCommand(const GameCommand& command, const AuthoritativeCommandResult& outcome)
 {
+    if (smokeRosterEncounter && rosterEncounterSmoke.running
+        && (std::holds_alternative<AttackCommand>(command.payload)
+            || std::holds_alternative<EndTurnCommand>(command.payload))) {
+        const unsigned id = command.playerId.value;
+        const bool attack = std::holds_alternative<AttackCommand>(command.payload);
+        if (id < 1 || id > 4 || outcome.result.status != CommandStatus::Accepted) {
+            rosterEncounterSmoke.failed = true;
+        } else {
+            ++(attack ? rosterEncounterSmoke.attacks[id] : rosterEncounterSmoke.endTurns[id]);
+        }
+        Object* actor = networkWorldPlayerActor(command.playerId);
+        std::fprintf(stderr, "NATIVE_ROSTER_ENCOUNTER_COMMAND player=%u sequence=%llu attack=%d accepted=%d ap=%d host_executor=1\n",
+            id, static_cast<unsigned long long>(command.sequence.value), attack,
+            outcome.result.status == CommandStatus::Accepted,
+            actor != nullptr ? actor->data.critter.combat.ap : -1);
+    }
+    if (smokeRosterTrade && configuredPlayers == 4) {
+        if (const auto* trade = std::get_if<DirectTradeCommand>(&command.payload)) {
+            const auto player = command.playerId.value;
+            if (player >= 1 && player <= 4) {
+                if (outcome.result.status == CommandStatus::Accepted) ++rosterTradeSmoke.accepted[player];
+                else {
+                    ++rosterTradeSmoke.rejected[player];
+                    rosterTradeSmoke.rejectionActions[player] |= 1u << static_cast<unsigned>(trade->action);
+                }
+                const bool participant = player == 3 || player == 4;
+                if ((outcome.result.status == CommandStatus::Accepted) != participant
+                    || (!participant && outcome.result.rejection != CommandRejection::InvalidAction))
+                    rosterTradeSmoke.failed = true;
+                std::fprintf(stderr, "NATIVE_ROSTER_TRADE_COMMAND player=%u sequence=%llu action=%u accepted=%d rejection=%d host_executor=1\n",
+                    player, static_cast<unsigned long long>(command.sequence.value),
+                    static_cast<unsigned>(trade->action), outcome.result.status == CommandStatus::Accepted,
+                    static_cast<int>(outcome.result.rejection));
+            }
+        }
+    }
     const auto* face = std::get_if<FaceCommand>(&command.payload);
     if (configuredPlayers <= 2 || !smokeTestEnabled || face == nullptr
         || face->rotation != static_cast<int>(command.playerId.value % ROTATION_COUNT)
@@ -2114,6 +2264,10 @@ void networkRuntimeBackgroundProcess()
                 submitHostCommand(RestCommand { minutes });
             }
             while (std::optional<GameEvent> event = networkWorldTakeDeferredEvent()) {
+                if (smokeRosterRewards) {
+                    if (const auto* award = std::get_if<PartyExperienceAwardedEvent>(&event->payload))
+                        observeRosterRewardSmokeEvent(*award);
+                }
                 const auto* closedModal = std::get_if<SharedModalStateChangedEvent>(&event->payload);
                 bool initialAttack = smokeGuestCombatStart && std::holds_alternative<AttackStartedEvent>(event->payload);
                 bool needsProgressionCheckpoint =
@@ -2325,6 +2479,30 @@ void networkRuntimeBackgroundProcess()
             lastSentLocalRotation = localActor->rotation;
         }
         while (std::optional<CommandResult> result = lobby.takeCommandResult()) {
+            if (smokeRosterEncounter && std::find(rosterEncounterSmoke.pendingResults.begin(),
+                    rosterEncounterSmoke.pendingResults.end(), result->commandSequence)
+                    != rosterEncounterSmoke.pendingResults.end()) {
+                if (result->status != CommandStatus::Accepted) rosterEncounterSmoke.failed = true;
+                ++rosterEncounterSmoke.resultsReceived;
+                std::fprintf(stderr, "NATIVE_ROSTER_ENCOUNTER_RESULT player=%u sequence=%llu accepted=%d targeted=1\n",
+                    networkRuntimePresentedPlayerId().value,
+                    static_cast<unsigned long long>(result->commandSequence.value),
+                    result->status == CommandStatus::Accepted);
+            }
+            if (smokeRosterTrade) {
+                for (auto& pending : rosterTradeSmoke.results) {
+                    if (pending.sequence != result->commandSequence) continue;
+                    if (pending.received || pending.expected != result->status
+                        || (pending.expected == CommandStatus::Rejected
+                            && result->rejection != CommandRejection::InvalidAction))
+                        rosterTradeSmoke.failed = true;
+                    pending.received = true;
+                    std::fprintf(stderr, "NATIVE_ROSTER_TRADE_RESULT player=%u sequence=%llu action=%u accepted=%d targeted=1\n",
+                        networkRuntimePresentedPlayerId().value,
+                        static_cast<unsigned long long>(result->commandSequence.value),
+                        static_cast<unsigned>(pending.action), result->status == CommandStatus::Accepted);
+                }
+            }
             if (pendingScannerActivation.has_value()
                 && result->commandSequence.value == pendingScannerActivation->sequence.value)
                 pendingScannerActivation->result = *result;
@@ -2424,6 +2602,16 @@ void networkRuntimeBackgroundProcess()
                 applied = networkWorldApplyItemDrop(*drop);
             } else if (const auto* attack = std::get_if<AttackStartedEvent>(&event->payload)) {
                 applied = networkWorldApplyPeerAttack(*attack);
+                if (applied && smokeRosterEncounter) {
+                    for (unsigned id = 1; id <= 4; ++id) {
+                        auto actorId = networkWorldFindEntity(networkWorldPlayerActor(PlayerId { id }));
+                        if (actorId.has_value() && *actorId == attack->actorId) {
+                            ++rosterEncounterSmoke.observedAttacks[id];
+                            std::fprintf(stderr, "NATIVE_ROSTER_ENCOUNTER_ATTACK observer=%u player=%u target=%u replicated=1\n",
+                                networkRuntimePresentedPlayerId().value, id, attack->targetId.value);
+                        }
+                    }
+                }
                 if (applied && (smokeScenario == SmokeScenario::CombatAttack
                         || smokeScenario == SmokeScenario::CombatKill
                         || smokeScenario == SmokeScenario::CombatReconnect)) {
@@ -2463,6 +2651,7 @@ void networkRuntimeBackgroundProcess()
                 }
             } else if (const auto* award = std::get_if<PartyExperienceAwardedEvent>(&event->payload)) {
                 applied = networkWorldApplyPeerPartyExperience(*award);
+                if (applied && smokeRosterRewards) observeRosterRewardSmokeEvent(*award);
             } else if (const auto* start = std::get_if<CombatRequestedEvent>(&event->payload)) {
                 applied = networkWorldFindObject(start->actorId) != nullptr;
             } else if (const auto* combat = std::get_if<CombatTurnStateChangedEvent>(&event->payload)) {
@@ -2734,6 +2923,10 @@ void networkRuntimeBackgroundProcess()
             }
         }
     }
+    if (smokeRosterEncounter && !tickRosterEncounterSmoke()) {
+        rosterEncounterSmoke.failed = true;
+        if (launchOptions.mode == NetworkLaunchMode::Host && isInCombat()) combat_over_from_load();
+    }
     networkRuntimeProcessPartyDefeat();
     reportAgentWorldState();
     reportLobbyStatus();
@@ -2752,6 +2945,10 @@ bool startConfiguredRuntime()
     rosterPregameStarted = rosterGameplayStarted = false;
     rosterSmokeFacedPlayers.clear();
     rosterSmokeReconnectedPlayers.clear();
+    rosterTradeSmoke = {};
+    rosterRewardSmoke = {};
+    rosterEncounterSmoke = {};
+    rosterCompanionSmoke = {};
     if (configuredPlayers > 2 && launchOptions.mode == NetworkLaunchMode::Host) {
         if (!rosterBootstrap.start(launchOptions.port, digest, sessionId, 5000, configuredPlayers)
             || !rosterLobby.startHost(sessionId, configuredPlayers)) {
@@ -2844,7 +3041,8 @@ bool networkRuntimeConfigure(int argc, char** argv)
     launchOptions = result.options;
     smokeTestEnabled = false;
     smokeNativeRoster = smokeNativeRosterTravel = false;
-    smokeRosterSave = smokeRosterReconnect = smokeRosterCombat = smokeRosterRest = false;
+    smokeRosterSave = smokeRosterReconnect = smokeRosterCombat = smokeRosterRest = smokeRosterTrade = false;
+    smokeRosterRewards = smokeRosterEncounter = smokeRosterCompanions = false;
     smokeRosterSavedSlot = -1;
     smokeScenario = SmokeScenario::Movement;
     smokeNativeInventoryDefeat = smokeNativeInventoryDefeatTriggered = false;
@@ -2904,6 +3102,14 @@ bool networkRuntimeConfigure(int argc, char** argv)
         } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-rest") == 0) {
             smokeRosterRest = true;
             smokeScenario = SmokeScenario::Rest;
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-trade") == 0) {
+            smokeRosterTrade = true;
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-rewards") == 0) {
+            smokeRosterRewards = true;
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-encounter") == 0) {
+            smokeRosterEncounter = true;
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-companions") == 0) {
+            smokeRosterCompanions = true;
         } else if (argv[index] != nullptr && std::strncmp(argv[index], "--multiplayer-smoke-roster-saved-slot=", 38) == 0) {
             const std::string slot = std::string(argv[index]).substr(38);
             if (slot.size() != 1 || slot[0] < '0' || slot[0] > '9') return false;
@@ -3228,6 +3434,7 @@ bool networkRuntimeSmokeTestPipboyScreensaver()
 
 const char* networkRuntimeSmokeTestMap()
 {
+    if (smokeRosterCompanions) return "ShadyW.map";
     if (smokeScenario == SmokeScenario::TypedStairsIndependent
         || smokeScenario == SmokeScenario::TypedStairsCrossMap) {
         return "ChilDrn2.map";
@@ -5926,12 +6133,466 @@ static bool reportRosterSmokeSavedState(const char* stage)
     return true;
 }
 
+static int rosterTradeItemQuantity(Object* actor)
+{
+    int quantity = 0;
+    if (actor != nullptr) {
+        for (int index = 0; index < actor->data.inventory.length; ++index) {
+            const auto& entry = actor->data.inventory.items[index];
+            if (entry.item->pid == PROTO_ID_STIMPACK) quantity += entry.quantity;
+        }
+    }
+    return quantity;
+}
+
+static bool submitRosterTradeSmoke(const DirectTradeCommand& command, CommandStatus expected)
+{
+    const bool host = launchOptions.mode == NetworkLaunchMode::Host;
+    if (!host) rosterTradeSmoke.results.push_back({ lobby.nextLocalCommandSequence(), command.action, expected });
+    const bool accepted = networkRuntimeSubmitDirectTrade(command);
+    if ((!host && !accepted) || (host && accepted != (expected == CommandStatus::Accepted))) {
+        rosterTradeSmoke.failed = true;
+        return false;
+    }
+    return true;
+}
+
+static bool tickRosterTradeSmoke(bool hostMayPrepare)
+{
+    auto& smoke = rosterTradeSmoke;
+    if (smoke.failed || smoke.completed) return !smoke.failed;
+    const bool host = launchOptions.mode == NetworkLaunchMode::Host;
+    const auto local = networkRuntimePresentedPlayerId();
+    Object* first = networkWorldPlayerActor(PlayerId { 3 });
+    Object* second = networkWorldPlayerActor(PlayerId { 4 });
+    if (first == nullptr || second == nullptr) return true;
+    if (smoke.observerInventories[0] == 0) {
+        for (unsigned index = 0; index < 2; ++index) {
+            Object* observer = networkWorldPlayerActor(PlayerId { index + 1 });
+            smoke.observerInventories[index] = rosterInventoryFingerprint(observer);
+            smoke.observerCaps[index] = item_caps_total(observer);
+        }
+    }
+    if (host && hostMayPrepare && !smoke.prepared) {
+        if (anim_busy(first) != 0 || anim_busy(second) != 0) return true;
+        if (obj_dist(first, second) != 1) {
+            int adjacent = -1;
+            for (int rotation = 0; rotation < ROTATION_COUNT; ++rotation) {
+                int candidate = tile_num_in_direction(first->tile, rotation, 1);
+                if (hexGridTileIsValid(candidate)
+                    && obj_blocking_at(second, candidate, first->elevation) == nullptr) {
+                    adjacent = candidate;
+                    break;
+                }
+            }
+            if (adjacent == -1 || obj_move_to_tile(second, adjacent, first->elevation, nullptr) == -1) return false;
+        }
+        for (Object* actor : { first, second }) {
+            InventoryItem* stack = nullptr;
+            for (int index = 0; index < actor->data.inventory.length; ++index) {
+                auto& entry = actor->data.inventory.items[index];
+                if (entry.item->pid != PROTO_ID_STIMPACK) continue;
+                if (stack != nullptr) return false;
+                stack = &entry;
+            }
+            Object* item = stack != nullptr ? stack->item : nullptr;
+            if (stack != nullptr) stack->quantity = 3;
+            else if (obj_pid_new(&item, PROTO_ID_STIMPACK) == -1
+                || obj_disconnect(item, nullptr) == -1 || item_add_force(actor, item, 3) != 0) return false;
+            if (!networkWorldEnsureItemRegistered(item).has_value()
+                || item_caps_adjust(actor, 10 - item_caps_total(actor)) != 0) return false;
+        }
+        smoke.prepared = true;
+    }
+    if (host && smoke.prepared && !smoke.published) {
+        WorldSnapshot prepared;
+        if (!captureRuntimeCheckpoint(lobby.latestAuthoritativeEvent(), prepared)) return true;
+        if (!lobby.sendAuthoritativeState(prepared)) return false;
+        smoke.published = true;
+        std::fprintf(stderr, "NATIVE_ROSTER_TRADE_PREPARED players=4 first=3 second=4 caps=20 items=6 adjacent=1\n");
+    }
+    auto trade = networkWorldDirectTradeState();
+    if (!host && local == PlayerId { 3 } && !smoke.began && !trade.has_value()
+        && networkWorldPhase() == SessionPhase::Exploration && item_caps_total(first) == 10
+        && item_caps_total(second) == 10 && rosterTradeItemQuantity(first) == 3
+        && rosterTradeItemQuantity(second) == 3 && obj_dist(first, second) == 1) {
+        auto target = networkWorldFindEntity(second);
+        if (!target.has_value()) return false;
+        DirectTradeCommand begin;
+        begin.action = DirectTradeAction::Begin;
+        begin.tradeId = nextDirectTradeId++;
+        begin.otherPlayerId = PlayerId { 4 };
+        begin.otherActorId = *target;
+        if (!submitRosterTradeSmoke(begin, CommandStatus::Accepted)) return false;
+        smoke.began = true;
+    }
+    if (trade.has_value() && trade->status == DirectTradeStatus::Negotiating) {
+        if (trade->participants[0].playerId != PlayerId { 3 }
+            || trade->participants[1].playerId != PlayerId { 4 }) return false;
+        if (local.value <= 2 && !smoke.observerSubmitted && trade->revision == 1) {
+            for (auto action : { DirectTradeAction::SetOffer, DirectTradeAction::Confirm, DirectTradeAction::Cancel }) {
+                DirectTradeCommand foreign;
+                foreign.action = action;
+                foreign.tradeId = trade->tradeId;
+                foreign.revision = trade->revision;
+                if (!submitRosterTradeSmoke(foreign, CommandStatus::Rejected)) return false;
+            }
+            smoke.observerSubmitted = true;
+        }
+        if (!host && local == PlayerId { 2 } && smoke.observerSubmitted && !smoke.observerReported
+            && smoke.results.size() == 3
+            && std::all_of(smoke.results.begin(), smoke.results.end(), [](const auto& result) { return result.received; })) {
+            if (!lobby.sendChatMessage("Trade observers are ready")) return false;
+            smoke.observerReported = true;
+        }
+        const unsigned foreignActions = (1u << static_cast<unsigned>(DirectTradeAction::SetOffer))
+            | (1u << static_cast<unsigned>(DirectTradeAction::Confirm))
+            | (1u << static_cast<unsigned>(DirectTradeAction::Cancel));
+        if (host && smoke.observersReady && !smoke.offersAllowed) {
+            if (trade->revision != 1 || smoke.rejected[1] != 3 || smoke.rejected[2] != 3
+                || smoke.rejectionActions[1] != foreignActions || smoke.rejectionActions[2] != foreignActions
+                || trade->participants[0].confirmedRevision.has_value() || trade->participants[1].confirmedRevision.has_value()
+                || !trade->participants[0].offer.items.empty() || !trade->participants[1].offer.items.empty()
+                || trade->participants[0].offer.caps != 0 || trade->participants[1].offer.caps != 0) return false;
+            if (!lobby.sendChatMessage("Trade offers may proceed")) return false;
+            smoke.offersAllowed = true;
+            std::fprintf(stderr, "NATIVE_ROSTER_TRADE_OBSERVERS_PASS players=1,2 rejections=6 revision_held=1 offers_held=1 confirmations_held=1\n");
+        }
+        if (!host && local.value >= 3 && !smoke.offered
+            && ((local.value == 3 && smoke.offersAllowed && trade->revision == 1)
+                || (local.value == 4 && trade->revision == 2))) {
+            Object* actor = local.value == 3 ? first : second;
+            DirectTradeCommand offer;
+            offer.action = DirectTradeAction::SetOffer;
+            offer.tradeId = trade->tradeId;
+            offer.revision = trade->revision;
+            offer.offer.caps = local.value == 3 ? 2 : 5;
+            for (int index = 0; index < actor->data.inventory.length; ++index) {
+                Object* item = actor->data.inventory.items[index].item;
+                if (item->pid == PROTO_ID_STIMPACK) {
+                    auto registered = networkWorldFindEntity(item);
+                    if (!registered.has_value()) return false;
+                    offer.offer.items.push_back({ *registered, local.value == 3 ? 1u : 2u });
+                    break;
+                }
+            }
+            if (offer.offer.items.empty() || !submitRosterTradeSmoke(offer, CommandStatus::Accepted)) return false;
+            smoke.offered = true;
+        }
+        if (!host && local.value >= 3 && smoke.offered && !smoke.confirmed && trade->revision == 3
+            && (local.value == 3 || trade->participants[0].confirmedRevision == 3)) {
+            DirectTradeCommand confirm;
+            confirm.action = DirectTradeAction::Confirm;
+            confirm.tradeId = trade->tradeId;
+            confirm.revision = trade->revision;
+            if (!submitRosterTradeSmoke(confirm, CommandStatus::Accepted)) return false;
+            smoke.confirmed = true;
+        }
+    }
+    if (networkWorldPhase() == SessionPhase::Exploration && item_caps_total(first) == 13
+        && item_caps_total(second) == 7 && rosterTradeItemQuantity(first) == 4 && rosterTradeItemQuantity(second) == 2) {
+        for (unsigned index = 0; index < 2; ++index) {
+            Object* observer = networkWorldPlayerActor(PlayerId { index + 1 });
+            if (rosterInventoryFingerprint(observer) != smoke.observerInventories[index]
+                || item_caps_total(observer) != smoke.observerCaps[index]) return false;
+        }
+        if (host) {
+            if (smoke.accepted[3] != 3 || smoke.accepted[4] != 2
+                || smoke.accepted[1] != 0 || smoke.accepted[2] != 0
+                || smoke.rejected[1] != 3 || smoke.rejected[2] != 3) return false;
+            for (unsigned id = 2; id <= 4; ++id)
+                if (lobby.acknowledgedEvent(PlayerId { id }).value < lobby.latestAuthoritativeEvent().value) return true;
+        } else {
+            const std::size_t expected = local.value == 4 ? 2 : 3;
+            if (smoke.results.size() != expected
+                || !std::all_of(smoke.results.begin(), smoke.results.end(), [](const auto& result) { return result.received; })) return true;
+        }
+        smoke.completed = true;
+        std::fprintf(stderr, "NATIVE_ROSTER_TRADE_PASS player=%u first=3 second=4 caps3=13 caps4=7 items3=4 items4=2 caps_conserved=20 items_conserved=6 observers_unchanged=1 targeted_results=%zu authenticated_streams=1 native_executor=1\n",
+            local.value, smoke.results.size());
+    }
+    return !smoke.failed;
+}
+
+static bool tickRosterRewardSmoke(bool hostMayAward)
+{
+    auto& smoke = rosterRewardSmoke;
+    if (smoke.failed || smoke.completed) return !smoke.failed;
+    const bool host = launchOptions.mode == NetworkLaunchMode::Host;
+    if (!host && (lobby.state() != NetworkLobbyState::Ready || lobby.recoveryInProgress() || !replicaWorldReady)) return true;
+    const auto local = networkRuntimePresentedPlayerId();
+    if (!smoke.baselineCaptured) {
+        for (unsigned id = 1; id <= 4; ++id) {
+            Object* actor = networkWorldPlayerActor(PlayerId { id });
+            auto* player = playerStateForActor(actor);
+            if (player == nullptr) return true;
+            if (player->build.experience != 0 || player->build.level != 1
+                || player->build.unspentSkillPoints != 0 || stat_get_base(actor, STAT_INTELLIGENCE) != 5)
+                return false;
+            smoke.initialHitPointBonus[id] = player->build.bonusStats[STAT_MAXIMUM_HIT_POINTS];
+        }
+        smoke.baselineCaptured = true;
+    }
+    if (!host && !smoke.replicaChecked) {
+        std::vector<CharacterBuild> previous;
+        for (unsigned id = 1; id <= 4; ++id)
+            previous.push_back(playerStateForActor(networkWorldPlayerActor(PlayerId { id }))->build);
+        if (stat_pc_add_party_experience(999999) != 0) return false;
+        for (unsigned id = 1; id <= 4; ++id)
+            if (playerStateForActor(networkWorldPlayerActor(PlayerId { id }))->build != previous[id - 1]) return false;
+        if (!lobby.sendChatMessage("Party reward replicas are ready")) return false;
+        smoke.replicaChecked = true;
+        std::fprintf(stderr, "NATIVE_ROSTER_REWARD_REPLICA_PASS player=%u attempted=999999 all_builds_unchanged=1 party_entry_point=1\n", local.value);
+    }
+    bool peersApplied = true;
+    if (host) {
+        for (unsigned id = 2; id <= 4; ++id)
+            peersApplied = peersApplied && lobby.acknowledgedEvent(PlayerId { id }).value >= lobby.latestAuthoritativeEvent().value;
+        const bool replicasReady = smoke.replicasReady[2] && smoke.replicasReady[3] && smoke.replicasReady[4];
+        if (hostMayAward && replicasReady && smoke.awardsIssued == 0) {
+            if (stat_pc_add_party_experience(1101) != 0) return false;
+            smoke.awardsIssued = 1;
+            return true;
+        }
+        if (hostMayAward && smoke.awardsIssued == 1 && smoke.eventsSeen == 1 && peersApplied) {
+            for (unsigned id = 1; id <= 4; ++id) {
+                const auto& build = playerStateForActor(networkWorldPlayerActor(PlayerId { id }))->build;
+                if (build.experience != 1101 || build.level != 2 || build.unspentSkillPoints != 15) return false;
+            }
+            if (stat_pc_add_party_experience(125) != 0) return false;
+            smoke.awardsIssued = 2;
+            return true;
+        }
+    }
+    if (smoke.eventsSeen != 2 || smoke.eventAmount != 1226 || (host && !peersApplied)) return !smoke.failed;
+    for (unsigned id = 1; id <= 4; ++id) {
+        Object* actor = networkWorldPlayerActor(PlayerId { id });
+        auto* player = playerStateForActor(actor);
+        const auto& build = player->build;
+        // The event attributes the host's award; the following complete state
+        // carries the native level-up results, without running those rules twice.
+        if (build.experience != 1226) return true;
+        ScopedActingPlayerContext acting(*player, actor);
+        if (build.level != 2 || build.processedLevel != 2 || build.unspentSkillPoints != 15
+            || build.pendingPerks != 0
+            || build.bonusStats[STAT_MAXIMUM_HIT_POINTS] != smoke.initialHitPointBonus[id] + 4
+            || stat_pc_get(PC_STAT_EXPERIENCE) != 1226 || stat_pc_get(PC_STAT_LEVEL) != 2
+            || stat_pc_get(PC_STAT_UNSPENT_SKILL_POINTS) != 15) return false;
+        std::fprintf(stderr, "NATIVE_ROSTER_REWARD_BUILD observer=%u player=%u xp=1226 level=2 skill_points=15 hp_bonus_delta=4 native_context=1\n", local.value, id);
+    }
+    smoke.completed = true;
+    std::fprintf(stderr, "NATIVE_ROSTER_REWARD_PASS player=%u players=4 awards=2 amount_each=1226 party_xp_total=4904 native_level=2 skill_points=15 full_reward_policy=1 replicated_events=2 guest_award_ignored=%d\n",
+        local.value, !host && smoke.replicaChecked);
+    return !smoke.failed;
+}
+
+static bool tickRosterCompanionSmoke(bool hostMayPrepare)
+{
+    auto& smoke = rosterCompanionSmoke;
+    if (smoke.completed) return true;
+    const bool host = launchOptions.mode == NetworkLaunchMode::Host;
+    if (!host && (lobby.state() != NetworkLobbyState::Ready || lobby.recoveryInProgress() || !replicaWorldReady)) return true;
+    if (!smoke.baselineCaptured) {
+        if (getPartyMemberCount() > 1) return false;
+        for (unsigned id = 1; id <= 4; ++id) {
+            Object* actor = networkWorldPlayerActor(PlayerId { id });
+            if (actor == nullptr) return true;
+            smoke.humanIds[id] = actor->id;
+            smoke.humanScripts[id] = actor->sid;
+        }
+        // Restore the native empty-party case before first membership arrives.
+        // This exercises the fallback that previously selected player 2 on
+        // every replica, including replicas assigned players 3 and 4.
+        DB_FILE* stream = db_fopen("roster-empty-party.dat", "wb");
+        bool written = stream != nullptr && db_fwriteInt(stream, 0) == 0 && db_fwriteInt(stream, 20000) == 0;
+        if (stream != nullptr && db_fclose(stream) != 0) written = false;
+        if (!written) return false;
+        stream = db_fopen("roster-empty-party.dat", "rb");
+        bool loaded = stream != nullptr && partyMemberLoad(stream) == 0;
+        if (stream != nullptr && db_fclose(stream) != 0) loaded = false;
+        if (!loaded || getPartyMemberCount() != 0) return false;
+        smoke.baselineCaptured = true;
+    }
+    Object* companion = nullptr;
+    for (EntityId id : networkWorldDialogueSmokeTargets()) {
+        Object* candidate = networkWorldFindObject(id);
+        if (candidate != nullptr && std::strcmp(object_name(candidate), "Ian") == 0) {
+            companion = candidate;
+            break;
+        }
+    }
+    if (companion == nullptr) return false;
+    if (host && hostMayPrepare && !smoke.prepared) {
+        if (networkWorldPhase() != SessionPhase::Exploration || isPartyMember(companion)
+            || partyMemberAdd(companion) != 0) return false;
+        smoke.prepared = true;
+    }
+    if (host && smoke.prepared && !smoke.published) {
+        WorldSnapshot snapshot;
+        if (!captureRuntimeCheckpoint(lobby.latestAuthoritativeEvent(), snapshot)) return true;
+        if (!lobby.sendAuthoritativeState(snapshot)) return false;
+        smoke.published = true;
+    }
+    if (!isPartyMember(companion) || (host && !smoke.published)) return true;
+    if (getPartyMemberCount() != 2 || partyMemberFindObjFromPid(obj_dude->pid) != obj_dude) return false;
+    for (unsigned id = 1; id <= 4; ++id) {
+        Object* actor = networkWorldPlayerActor(PlayerId { id });
+        if (actor == nullptr || actor->id != smoke.humanIds[id] || actor->sid != smoke.humanScripts[id]) return false;
+        if (actor->sid != -1) {
+            Script* script = nullptr;
+            if (scr_ptr(actor->sid, &script) != 0 || script == nullptr
+                || script->owner != actor || script->scr_oid != actor->id) return false;
+        }
+    }
+    if (!host && !lobby.sendChatMessage("Roster companion replicas are complete")) return false;
+    smoke.completed = true;
+    std::fprintf(stderr, "NATIVE_ROSTER_COMPANION_PASS player=%u players=4 first_companion=1 empty_native_party_load=1 native_local_leader=1 human_ids_preserved=1 human_scripts_preserved=1 replica_membership=%d\n",
+        networkRuntimePresentedPlayerId().value, !host);
+    return true;
+}
+
+static bool tickRosterEncounterSmoke()
+{
+    auto& smoke = rosterEncounterSmoke;
+    if (smoke.failed || smoke.completed || smoke.submitting || !networkWorldActive()) return !smoke.failed;
+    const bool host = launchOptions.mode == NetworkLaunchMode::Host;
+    if (host && !smoke.running) return true;
+    if (host && std::chrono::steady_clock::now() >= smoke.deadline) {
+        std::fprintf(stderr, "NATIVE_ROSTER_ENCOUNTER_FAIL gate=native_loop_deadline\n");
+        return false;
+    }
+    if (networkWorldPhase() == SessionPhase::Combat) {
+        smoke.sawCombat = true;
+        if (host) {
+            Object* nativeTurn = combat_whose_turn();
+            if (nativeTurn != nullptr && !networkWorldCombatOwner(nativeTurn).has_value()) smoke.aiTurnSeen = true;
+        }
+        if (!smoke.initiativeChecked) {
+            WorldSnapshot snapshot;
+            if (!networkWorldCaptureSnapshot({}, snapshot)) return true;
+            std::array<bool, 5> owners {};
+            bool nativeNpc = false;
+            for (const auto& entry : snapshot.combat.initiative) {
+                const unsigned id = entry.ownerId.value;
+                if (id == 0) {
+                    nativeNpc = true;
+                    continue;
+                }
+                auto actorId = networkWorldFindEntity(networkWorldPlayerActor(entry.ownerId));
+                if (id > 4 || owners[id] || !actorId.has_value() || *actorId != entry.actorId) return false;
+                owners[id] = true;
+            }
+            if (!owners[1] || !owners[2] || !owners[3] || !owners[4] || !nativeNpc) return true;
+            smoke.initiativeChecked = true;
+            std::fprintf(stderr, "NATIVE_ROSTER_ENCOUNTER_INITIATIVE player=%u players=4 native_npc=1 canonical_actors=1 entries=%zu\n",
+                networkRuntimePresentedPlayerId().value, snapshot.combat.initiative.size());
+        }
+        if (host) {
+            bool finished = smoke.aiTurnSeen;
+            for (unsigned id = 1; id <= 4; ++id)
+                finished = finished && smoke.attacks[id] == 1 && smoke.endTurns[id] == 1;
+            if (finished) {
+                // Exit at a bounded native turn boundary. The fixture proves
+                // installed combat rules and transport, not campaign victory.
+                combat_over_from_load();
+                return true;
+            }
+        }
+        const auto local = networkRuntimePresentedPlayerId();
+        Object* actor = networkWorldPlayerActor(local);
+        const auto revision = networkWorldCombatTurnRevision();
+        if (networkWorldActiveCombatOwner() != local || actor == nullptr
+            || actor->data.critter.combat.ap <= 0 || revision == smoke.submittedTurn
+            || (host && combat_whose_turn() != actor)) return true;
+        if (smoke.submittedTurn != 0) return false;
+        smoke.submittedTurn = revision;
+        smoke.submitting = true;
+        const int before = actor->data.critter.combat.ap;
+        if (!host) smoke.pendingResults.push_back(lobby.nextLocalCommandSequence());
+        bool sent = networkRuntimeSubmitCombatAttack(networkWorldCombatSmokeTarget(), HIT_MODE_PUNCH, HIT_LOCATION_UNCALLED);
+        if (host) {
+            sent = sent && actor->data.critter.combat.ap < before;
+            sent = sent && submitHostCommand(EndTurnCommand { revision });
+            combat_end_turn();
+        } else if (sent) {
+            smoke.pendingResults.push_back(lobby.nextLocalCommandSequence());
+            sent = lobby.sendLocalEndTurn(revision, networkWorldPhaseRevision());
+        }
+        smoke.submitting = false;
+        if (!sent) return false;
+        std::fprintf(stderr, "NATIVE_ROSTER_ENCOUNTER_TURN player=%u revision=%llu initial_ap=%d authenticated_commands=2\n",
+            local.value, static_cast<unsigned long long>(revision), before);
+    } else if (!host && smoke.sawCombat && smoke.initiativeChecked) {
+        if (smoke.resultsReceived != 2) return true;
+        for (unsigned id = 1; id <= 4; ++id)
+            if (smoke.observedAttacks[id] != 1) return true;
+        if (!lobby.sendChatMessage("Roster encounter replicas are complete")) return false;
+        smoke.completed = true;
+        std::fprintf(stderr, "NATIVE_ROSTER_ENCOUNTER_PASS player=%u players=4 canonical_initiative=1 targeted_results=2 replicated_attacks=4 replica_only=1 bounded_exit=1\n",
+            networkRuntimePresentedPlayerId().value);
+    }
+    return true;
+}
+
+static bool runRosterEncounterSmokeHost()
+{
+    auto& smoke = rosterEncounterSmoke;
+    if (smoke.started) return !smoke.failed;
+    smoke.started = true;
+    if (!networkWorldPrepareCombatAttackSmoke()) return false;
+    Object* target = networkWorldFindObject(networkWorldCombatSmokeTarget());
+    if (target == nullptr || stat_set_bonus(target, STAT_MAXIMUM_HIT_POINTS, 1000) != 0) return false;
+    target->data.critter.hp = stat_level(target, STAT_MAXIMUM_HIT_POINTS);
+    for (unsigned id : { 1u, 3u, 4u }) {
+        Object* actor = networkWorldPlayerActor(PlayerId { id });
+        bool placed = false;
+        for (int rotation = 0; rotation < ROTATION_COUNT; ++rotation) {
+            int tile = tile_num_in_direction(target->tile, rotation, 1);
+            if (hexGridTileIsValid(tile) && obj_blocking_at(actor, tile, target->elevation) == nullptr
+                && obj_move_to_tile(actor, tile, target->elevation, nullptr) == 0) {
+                placed = true;
+                break;
+            }
+        }
+        if (!placed) return false;
+    }
+    WorldSnapshot prepared;
+    if (!networkWorldCaptureAuthoritativeState(lobby.latestAuthoritativeEvent(), prepared)
+        || !lobby.sendAuthoritativeState(prepared)) return false;
+    std::fprintf(stderr, "NATIVE_ROSTER_ENCOUNTER_PREPARED players=4 target=%u target_hp=%d adjacent=1 health_padding=1000\n",
+        networkWorldCombatSmokeTarget().value, critter_get_hits(target));
+    smoke.running = true;
+    smoke.deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+    STRUCT_664980 encounter {};
+    encounter.attacker = target;
+    encounter.defender = networkWorldPlayerActor(kHostPlayerId);
+    encounter.maxDamage = 500;
+    combat(&encounter);
+    smoke.running = false;
+    bool passed = !smoke.failed && smoke.sawCombat && smoke.initiativeChecked && smoke.aiTurnSeen
+        && networkWorldPhase() == SessionPhase::Exploration && !isInCombat();
+    for (unsigned id = 1; id <= 4; ++id)
+        passed = passed && smoke.attacks[id] == 1 && smoke.endTurns[id] == 1;
+    if (!passed) {
+        std::fprintf(stderr, "NATIVE_ROSTER_ENCOUNTER_FAIL phase=%d failed=%d initiative=%d ai_turn_seen=%d\n",
+            static_cast<int>(networkWorldPhase()), smoke.failed, smoke.initiativeChecked, smoke.aiTurnSeen);
+        return false;
+    }
+    WorldSnapshot completed;
+    if (!networkWorldCaptureAuthoritativeState(lobby.latestAuthoritativeEvent(), completed)
+        || !lobby.sendAuthoritativeState(completed)) return false;
+    smoke.completed = true;
+    std::fprintf(stderr, "NATIVE_ROSTER_ENCOUNTER_PASS player=1 players=4 canonical_initiative=1 native_loop=1 attacks=4 turn_completions=4 targeted_results=0 ai_turn_seen=1 bounded_exit=1\n");
+    return true;
+}
+
 static bool runNativeRosterSmoke()
 {
     if (configuredPlayers < 3) {
         setStatus("MULTIPLAYER ROSTER SMOKE FAILED: THREE OR FOUR PLAYERS REQUIRED");
         return false;
     }
+    if ((smokeRosterTrade || smokeRosterRewards || smokeRosterEncounter || smokeRosterCompanions) && configuredPlayers != 4) return false;
     std::optional<MultiplayerSaveSidecar> expectedSave;
     std::vector<std::pair<PlayerId, std::uint64_t>> expectedInventories;
     if (launchOptions.mode == NetworkLaunchMode::Host && smokeRosterSavedSlot >= 0) {
@@ -5976,6 +6637,10 @@ static bool runNativeRosterSmoke()
             sheet.playerId = networkRuntimePresentedPlayerId();
             sheet.name = "Roster Player " + std::to_string(sheet.playerId.value);
             sheet.primaryStats = { 5, 5, 5, 5, 5, 5, 10 };
+            if (smokeRosterEncounter) {
+                sheet.primaryStats[STAT_AGILITY] = 4 + static_cast<int>(sheet.playerId.value);
+                sheet.primaryStats[STAT_LUCK] = 11 - static_cast<int>(sheet.playerId.value);
+            }
             sheet.taggedSkills = { SKILL_SMALL_GUNS, SKILL_FIRST_AID, SKILL_SPEECH };
             pendingLocalSheet = sheet;
         }
@@ -6063,6 +6728,13 @@ static bool runNativeRosterSmoke()
                     local.value, ready.size());
             }
         }
+        if (initialized && faceSent && smokeRosterTrade && launchOptions.mode == NetworkLaunchMode::Join
+            && !tickRosterTradeSmoke(false)) break;
+        if (initialized && faceSent && smokeRosterRewards && launchOptions.mode == NetworkLaunchMode::Join
+            && !tickRosterRewardSmoke(false)) break;
+        if (initialized && faceSent && smokeRosterCompanions && launchOptions.mode == NetworkLaunchMode::Join
+            && !tickRosterCompanionSmoke(false)) break;
+        if (smokeRosterEncounter && rosterEncounterSmoke.failed) break;
         if (initialized && faceSent && launchOptions.mode == NetworkLaunchMode::Host && !terminalRequested) {
             bool everyPlayerFaced = true;
             for (PlayerId id : networkWorldPlayerIds()) {
@@ -6116,7 +6788,28 @@ static bool runNativeRosterSmoke()
                         configuredPlayers, configuredPlayers);
                 }
             }
-            if (everyPlayerFaced && recovered && (!smokeRosterRest || restCompleted)) {
+            if (everyPlayerFaced && recovered && (!smokeRosterRest || restCompleted)
+                && smokeRosterTrade && !tickRosterTradeSmoke(true)) break;
+            if (everyPlayerFaced && recovered && smokeRosterRewards
+                && (!smokeRosterRest || restCompleted)
+                && (!smokeRosterTrade || rosterTradeSmoke.completed) && !tickRosterRewardSmoke(true)) break;
+            if (everyPlayerFaced && recovered && smokeRosterEncounter && (!smokeRosterRest || restCompleted)
+                && (!smokeRosterTrade || rosterTradeSmoke.completed)
+                && (!smokeRosterRewards || rosterRewardSmoke.completed)
+                && !runRosterEncounterSmokeHost()) break;
+            const bool encounterCompleted = !smokeRosterEncounter || (rosterEncounterSmoke.completed
+                && rosterEncounterSmoke.replicasCompleted[2] && rosterEncounterSmoke.replicasCompleted[3]
+                && rosterEncounterSmoke.replicasCompleted[4]);
+            if (everyPlayerFaced && recovered && smokeRosterCompanions && (!smokeRosterRest || restCompleted)
+                && (!smokeRosterTrade || rosterTradeSmoke.completed)
+                && (!smokeRosterRewards || rosterRewardSmoke.completed) && encounterCompleted
+                && !tickRosterCompanionSmoke(true)) break;
+            const bool companionsCompleted = !smokeRosterCompanions || (rosterCompanionSmoke.completed
+                && rosterCompanionSmoke.replicasCompleted[2] && rosterCompanionSmoke.replicasCompleted[3]
+                && rosterCompanionSmoke.replicasCompleted[4]);
+            if (everyPlayerFaced && recovered && (!smokeRosterRest || restCompleted)
+                && (!smokeRosterTrade || rosterTradeSmoke.completed)
+                && (!smokeRosterRewards || rosterRewardSmoke.completed) && encounterCompleted && companionsCompleted) {
                 if (smokeNativeStory && !storyCompleted) {
                     storyCompleted = networkWorldRunStoryResolverSmoke([&] {
                         auto result = networkRuntimePresentStory(StoryPresentationKind::Movie, MOVIE_VEXPLD,
@@ -6148,7 +6841,8 @@ static bool runNativeRosterSmoke()
                         }
                     }
                     MultiplayerSaveSidecar published;
-                    if (!SaveMultiplayerGameSlot(0) || !readRosterSmokeSave(published)
+                    if (!SaveMultiplayerGameSlot(0) || !TestMultiplayerSaveIdentityConservation(0)
+                        || !readRosterSmokeSave(published)
                         || !reportRosterSmokeSavedState("save")) {
                         std::fprintf(stderr, "NATIVE_ROSTER_SAVE_FAIL gate=native_disk_publication\n");
                         return false;

@@ -370,9 +370,11 @@ int gtime_q_process(Object* obj, void* data)
     }
 
     rc = critter_check_rads(obj_dude);
-    Object* peer = multiplayer::networkWorldPlayerActor(multiplayer::kGuestPlayerId);
-    if (peer != nullptr && peer != obj_dude && !multiplayer::networkRuntimeIsGuestReplica()) {
-        critter_check_rads(peer);
+    if (!multiplayer::networkRuntimeIsGuestReplica()) {
+        for (multiplayer::PlayerId playerId : multiplayer::networkWorldPlayerIds()) {
+            Object* peer = multiplayer::networkWorldPlayerActor(playerId);
+            if (peer != nullptr && peer != obj_dude) critter_check_rads(peer);
+        }
     }
 
     queue_clear_type(EVENT_TYPE_GAME_TIME, NULL);
@@ -405,6 +407,21 @@ int scr_map_q_process(Object* obj, void* data)
 }
 
 // 0x491B60
+bool scr_object_id_can_change(const Object* object)
+{
+    if (object == nullptr) return false;
+    for (int type = 0; type < SCRIPT_TYPE_COUNT; ++type) {
+        for (ScriptListExtent* extent = scriptlists[type].head; extent != nullptr; extent = extent->next) {
+            for (int index = 0; index < extent->length; ++index) {
+                const Script& script = extent->scripts[index];
+                if ((script.scr_oid == object->id && script.owner == nullptr)
+                    || (script.owner == object && script.scr_id != object->sid)) return false;
+            }
+        }
+    }
+    return true;
+}
+
 int new_obj_id()
 {
     // 0x51C7D4

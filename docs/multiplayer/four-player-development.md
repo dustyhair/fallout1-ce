@@ -3,7 +3,7 @@
 Work started October 12, 2026 on `multiplayer-four-player`, based on
 `multiplayer-plan` at `fdea936`. The remote was fetched before branching and
 the multiplayer branch was already current. Development is isolated in
-`/home/jwagner/Development/side_projects/fallout1-ce-four-player`; the installed
+`/home/jwagner/Development/side_projects/fallout/sources/fallout1-ce-four-player`; the installed
 game and saved two-player campaign have not been replaced.
 
 The two-player checkpoint records passing native fixtures and compatibility
@@ -42,6 +42,10 @@ protocol has version **1**, with its own compatibility tag and configured count.
   Published boundaries and story/ending revisions constrain acknowledgements.
   Reconnected peers receive a state checkpoint even when their event cursor is
   current; story/ending recovery cannot skip its state.
+  Replacement streams must receive their own story/ending checkpoint before
+  acknowledging it. Retained guest story completion waits for recovery, and
+  duplicate acknowledgements from the preceding presentation remain harmless
+  when the host advances to the next revision.
 - The native world binds every human actor to its canonical player/entity ID.
   The host remains the canonical story actor; each process presents its assigned
   local actor through `obj_dude`. Human actors are excluded from AI party turns.
@@ -64,20 +68,49 @@ protocol has version **1**, with its own compatibility tag and configured count.
   Cursor teardown now clears removal protection instead of its save exclusion,
   so old cursors are erased. Anonymous UI helpers are excluded from world
   registration even when their displayed art resembles a game object.
+- Shared map loading reconciles native IDs across the complete carried and
+  destination object forests, including nested inventories and NPC items.
+  Reassigned IDs retain network identity, ownership, timer pointers and script
+  owner bindings. Validation bounds inventory depth and rejects ambiguous
+  script bindings before applying a relocation plan.
+  A read-only inventory preflight runs before detaching native queue entries or
+  running their map-exit callbacks, so a later invalid actor cannot leave an
+  earlier knocked-out actor partially woken after a rejected transition.
+- Save entry points reject ambiguous identities before changing the slot,
+  cursor, thumbnail, backup state, native objects or queue. Native object
+  serialization restores a live attacker's pointer even when an individual
+  record write fails. Detached validation preserves valid dormant lighting
+  above the active renderer's light-level limit.
+- Restored human actors update their retained native player script's object ID.
+  Saved inventory scripts must already agree with their object's native ID;
+  inconsistent records are rejected before adopting any remote trees.
+- Midnight radiation processing covers the full canonical human roster. Native
+  companion membership retains each process's own player in party slot zero,
+  including replicas three and four, without converting humans to NPC IDs.
 - Runtime liveness, local feedback, combat ownership, giving/trading and journal
   output use the assigned local player and full roster. Journal `players` and
   `local_player_id` remove the guest-2 assumption while retaining legacy fields.
 
 ## Verification
 
-The enabled Debug build passes **10 CTest gates**; the disabled build passes
-**4**. These include actual TLS admission, character roster exchange and gameplay
+The enabled build has **14 CTest gates**; the disabled configuration passes
+**7**. These include actual TLS admission, character roster exchange and gameplay
 streams, command attribution and replay, per-peer failure/recovery, spoofed and
 unpublished acknowledgements, bounded story completion, exact save roster
 validation and detached-object failure cleanup. The detached parser and TLS
 bootstrap/gameplay suites also pass AddressSanitizer and UndefinedBehaviorSanitizer
-checks. All 17 Python tool tests pass. Invalid or duplicate player counts and
+checks. The October 22 continuation also passes four targeted ASan/UBSan gates
+covering detached object writes, midnight dispatch, native party leadership and
+roster gameplay transport. All 23 Python tool tests pass. Invalid or duplicate player counts and
 multiplayer flags in the disabled build fail explicitly.
+
+The registered map-exit conservation probe compiles the actual native world
+bridge against the current game objects. Rejected three- and four-player
+transitions preserve actor bytes, queue records and native registry/context
+without reaching map I/O. A valid-inventory control still executes the native
+wake callback and reaches one stubbed map read; real map travel is covered by
+the separate multi-process fixture. The probe cleans its temporary compiler
+outputs and supports Makefile and Ninja builds.
 
 Native tests use isolated profiles, installed data and separate Xvfb processes.
 Drivers pin the host fingerprint, compare every final peer digest, and require
@@ -99,11 +132,32 @@ exact timer deadlines. Native SAVE.DAT and sidecar hashes are checked, and loadi
 leaves published sidecar bytes unchanged. Fresh two-player disk/reconnect
 recovery also passes after the allocator correction.
 
+Fresh three- and four-player travel/save/load waves now retain an actual installed
+STIMPACK program on a nested guest item. They check the loaded program, exact
+local variables, script owner and native object ID, plus every restored human's
+native script binding. A controlled copy of the slot with a corrupted item script
+object ID is rejected at preflight; the driver restores the original bytes in a
+`finally` block. This validates script storage and binding, not a complete quest
+item interaction or every stock item script.
+
 The four-player combat fixture uses the actual native actors and AP executor,
 with distinct Agility/Quick Pockets contexts, idempotent inventory opening,
 native facing, foreign-turn rejection and end-turn progression through all four
 players. It restores the full native state afterwards. This is a bounded executor
 fixture, not acceptance of a complete interactive encounter.
+
+The opt-in native encounter fixture enters the real combat loop with an installed
+NPC and all four humans. Distinct Agility values produce AP 7/8/8/9 and remaining
+AP 4/5/5/6 after one authenticated attack per player. It observes a real NPC turn,
+targeted guest results and replicated attack owners. The NPC has padded health
+and the fixture explicitly exits combat, so this remains bounded native encounter
+coverage. The combined fixture also covers trade between players three and four,
+unanimous rest, party XP and level-up context, authenticated reconnect and movies.
+
+Native companion membership is checked with installed Ian: host and replicas
+execute the real membership path, every process retains its own party leader,
+human object/script IDs survive, and guests execute no scripts, attacks or RNG.
+This does not replace dialogue-based companion recruitment acceptance.
 
 Four independent native processes also pass one real movie, player-4
 authenticated reconnect before its completion acknowledgement, the four-player
@@ -116,46 +170,40 @@ Reproduce native fixtures with:
 
 ```sh
 python3 tools/test_native_multiplayer_roster.py \
-  /var/tmp/fallout-four-player-build/fallout-ce \
-  /var/tmp/fallout-capacity-data-20261002 --players 4 --travel --reconnect --combat
+  build-four-player/fallout-ce /path/to/isolated-fallout-data \
+  --players 4 --travel --reconnect --combat --encounter --companions \
+  --rest --trade --rewards --story
 python3 tools/test_native_multiplayer_roster_save.py \
-  /var/tmp/fallout-four-player-build/fallout-ce \
-  /var/tmp/fallout-capacity-data-20261002 --players 4
+  build-four-player/fallout-ce /path/to/isolated-fallout-data \
+  --players 4 --travel --real-item-script
+PYTHONPATH=tools python3 -m unittest discover -s tools/tests
+ctest --test-dir build-four-player --output-on-failure
 ```
 
-Build logs are `/var/tmp/fallout-four-player-hour-map-helper-build.log`,
-`/var/tmp/fallout-four-player-hour-map-helper-ctest.log`, and their `-off-` equivalents.
-Native artifact directories are printed by each driver and contain per-process
-logs and isolated saves. The original standard two-player campaign passed all
-18 native scenarios plus its core gate in
-`/var/tmp/fallout-four-player-native-campaign/summary.tsv`.
+The isolated data directory supplies `master.dat`, `critter.dat`, `fallout.cfg`
+and a lower-case `data/` tree. Disable TTS in its configuration, use empty test
+save directories and copy game data before running; do not point a fixture at
+an installed campaign profile. Each driver creates further isolated profiles
+and prints their paths. Successful test copies and resolved debugging artifacts
+are disposable; retain concise commands, candidate hashes and results instead.
 
-The expanded two-player matrix passed in three batches: 17 standard scenarios,
-the corrected fresh disk/reconnect recovery scenario, and 32 extended scenarios.
-These used successive pinned candidate binaries. All 50 process pairs exited
-zero; `/var/tmp/fallout-four-player-hour-campaign-summary.tsv` records each
-binary SHA-256 and artifact directory. Fresh recovery was rerun on the final
-candidate. This is fixture coverage, not a full ordinary campaign run.
-
-Final native artifacts include four-player save/load at
-`/var/tmp/fallout-native-roster-save-t87spg_z`, four-player movie/reconnect at
-`/var/tmp/fallout-native-roster-4g2kvbz8`, and two-player story/reconnect at
-`/tmp/fallout-native-story-s4mgh77m`.
+The October 22 expanded two-player matrix passed all 50 native process pairs
+and its headless core gate on one pinned candidate. Further fixes receive
+targeted reruns at their affected boundaries. Reproduce the full matrix with
+`FALLOUT_CAMPAIGN_FULL=1 bash tools/run_multiplayer_compatibility_campaign.sh`
+and its binary, isolated data and output-directory arguments. This is fixture
+coverage, not a full ordinary campaign run.
 
 ## Remaining acceptance
 
-**Known failure:** a three-player save made after map travel passes publication
-checks but is rejected during restore because a saved native identity collides
-with real scenery: ID 1521, PID `0x02000043`. Evidence is
-`/var/tmp/fallout-native-roster-save-aq3tmytj`. The strict restore check remains
-enabled. Travel followed by disk save/load is not accepted for release. Audit
-preserved actor/inventory IDs against destination map IDs before publication,
-including script and timer bindings; do not widen transient-helper exceptions
-to accept genuine map-object collisions.
+The initial checkpoint's travel/save collision with scenery ID 1521 is fixed by
+native ID reconciliation. Three- and four-player travel followed by disk save/load
+now passes without widening transient-helper exceptions or disabling strict
+script/identity checks.
 
 Four-player ordinary campaign completion is still open. In particular, exercise
 real interactive combat, dialogue policies and simultaneous voting, trade UI
-between different player pairs, party rewards, loot rotation, world-map/rest
+between different player pairs, quest reward flows, loot rotation, world-map/rest
 consent, companion recruitment and unclassified content scripts with all four
 players. Check every peer's digest and rule counters across those boundaries.
 Run extended sessions and save/reconnect interruption cases on supported
