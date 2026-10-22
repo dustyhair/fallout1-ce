@@ -19,6 +19,7 @@ import tempfile
 import time
 
 import test_native_multiplayer_roster as roster
+from native_tcp_relay import OpaqueTcpRelay
 
 
 PREPARE = r'''
@@ -81,6 +82,7 @@ def main():
     parser.add_argument('--remote-data-root', required=True, type=pathlib.PurePosixPath)
     parser.add_argument('--port', type=int, default=26980)
     parser.add_argument('--remote-port', type=int, default=27780)
+    parser.add_argument('--relay', action='store_true', help='Add a loopback opaque TCP relay on the remote-player path: 50 ms each direction, writes at most 4096 bytes, 1 ms write gaps.')
     parser.add_argument('--travel', action='store_true')
     parser.add_argument('--reconnect', action='store_true')
     for feature in ('combat', 'rest', 'trade', 'rewards', 'encounter', 'companions', 'loot'):
@@ -106,6 +108,7 @@ def main():
     success = False
     remote_started = False
     tunnel = None
+    relay = None
 
     def remote_python(code, *arguments, timeout=30):
         return subprocess.run(ssh + [args.remote, shlex.join(['python3', '-c', code, *map(str, arguments)])],
@@ -128,8 +131,12 @@ def main():
 
     print(f'NATIVE_CROSSHOST_START local_root={root} remote_root={remote_profile}', flush=True)
     try:
+        tunnel_target = args.port
+        if args.relay:
+            relay = OpaqueTcpRelay(args.port).start()
+            tunnel_target = relay.port
         tunnel = real_popen(ssh + ['-o', 'ExitOnForwardFailure=yes', '-N',
-                                  '-R', f'127.0.0.1:{args.remote_port}:127.0.0.1:{args.port}', args.remote],
+                                  '-R', f'127.0.0.1:{args.remote_port}:127.0.0.1:{tunnel_target}', args.remote],
                             start_new_session=True)
         time.sleep(0.5)
         if tunnel.poll() is not None:
@@ -151,6 +158,7 @@ def main():
             'combat': args.combat, 'rest': args.rest, 'trade': args.trade,
             'rewards': args.rewards, 'encounter': args.encounter,
             'companions': args.companions, 'dialogue': args.dialogue, 'loot': args.loot,
+            'relay': args.relay,
             'digest': proof['digest'], 'guest_rules': 0, 'transport': 'native TLS over private SSH reverse tunnel',
         }, sort_keys=True), flush=True)
         success = True
@@ -169,6 +177,12 @@ def main():
                 tunnel.wait(timeout=8)
         except Exception as error:
             cleanup_failures.append(('private tunnel', error))
+        try:
+            if relay is not None:
+                relay.stop()
+                print('NATIVE_CROSSHOST_RELAY_METRICS ' + json.dumps(relay.metrics(), sort_keys=True), flush=True)
+        except Exception as error:
+            cleanup_failures.append(('opaque loopback relay', error))
         if success and not cleanup_failures and not args.keep_profiles:
             remote_python('import pathlib,shutil,sys; shutil.rmtree(pathlib.Path(sys.argv[1]).parent)', remote_profile)
             shutil.rmtree(root)

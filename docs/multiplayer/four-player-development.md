@@ -99,15 +99,15 @@ protocol has version **1**, with its own compatibility tag and configured count.
 
 ## Verification
 
-The enabled build has **16 CTest gates**; the disabled configuration passes
+The enabled Linux build has **17 CTest gates**; the disabled configuration passes
 **7**. These include actual TLS admission, character roster exchange and gameplay
 streams, command attribution and replay, per-peer failure/recovery, spoofed and
 unpublished acknowledgements, bounded story completion, exact save roster
 validation and detached-object failure cleanup. The detached parser and TLS
 bootstrap/gameplay suites also pass AddressSanitizer and UndefinedBehaviorSanitizer
-checks. The October 22 continuation passes all 16 gates with ASan/UBSan,
+checks. The October 22 continuation passes the 16 existing gates with ASan/UBSan,
 including the native map-exit, world-map disconnect and shared-rest probes.
-All 23 Python tool tests pass. Invalid or duplicate player counts and
+The additional Python relay gate checks real socket behavior. All 23 Python tool tests pass. Invalid or duplicate player counts and
 multiplayer flags in the disabled build fail explicitly.
 
 The TLS roster suite also overlaps recovery for players two and three, then
@@ -124,6 +124,10 @@ the separate multi-process fixture. The probe cleans its temporary compiler
 outputs and supports Makefile and Ninja builds.
 Compiler budgets accommodate instrumented builds, and timed-out commands
 terminate their complete process group before temporary files are removed.
+
+A manual 640×480 review confirms that the ordinary lobby's four player rows,
+readiness labels and controls fit without overlap. This checks layout, not a
+complete manual character-selection and start sequence.
 
 The world-map disconnect probe runs actual runtime ingress and the native world
 executor with four loopback peers. It checks controller-three and controller-four
@@ -252,6 +256,15 @@ it is not a prolonged session over an unreliable network.
 binary, data and scratch paths it requires. Build and copy clean patch data
 there first, using matching read-only game archives. The wrapper closes its
 tunnel and removes successful local and remote game copies by default.
+
+Its optional `--relay` mode adds at least 50 ms delay in each direction,
+fragments writes to at most 4096 bytes and spaces them by at least 1 ms.
+The basic and combined cross-host waves pass under those conditions, including
+authenticated reconnect and remote-player dialogue. Byte accounting identifies
+queued encrypted bytes discarded on the deliberately abandoned first stream;
+the replacement stream completes the fixture. Three real socket controls cover
+byte conservation, bounded queues/backpressure, half-close, forced reset,
+subsequent reconnect and complete worker/socket cleanup.
 
 ## Remaining acceptance
 

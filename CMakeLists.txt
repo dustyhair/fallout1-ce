@@ -222,6 +222,13 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         add_test(NAME network-lobby-roster COMMAND fallout-network-lobby-roster-test)
         set_tests_properties(network-lobby-roster PROPERTIES TIMEOUT 45)
 
+        if(Python3_Interpreter_FOUND AND UNIX AND NOT APPLE)
+            add_test(NAME native-tcp-relay
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_tcp_relay.py")
+            set_tests_properties(native-tcp-relay PROPERTIES TIMEOUT 30)
+        endif()
+
         if(Python3_Interpreter_FOUND AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
             add_test(NAME native-map-exit-preflight
                 COMMAND "${Python3_EXECUTABLE}"
