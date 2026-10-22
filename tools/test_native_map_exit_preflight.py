@@ -26,7 +26,8 @@ def ninja_commands(build):
         text=True, timeout=30).splitlines()
 
 
-def compile_command(build, source):
+def compile_command(build, source, sourcefile='src/multiplayer/network_world.cc'):
+    target = source / sourcefile
     database = build / 'compile_commands.json'
     if database.is_file():
         for entry in json.loads(database.read_text()):
@@ -34,12 +35,12 @@ def compile_command(build, source):
             filename = pathlib.Path(entry['file'])
             if not filename.is_absolute():
                 filename = directory / filename
-            if filename.resolve() == source / 'src/multiplayer/network_world.cc':
+            if filename.resolve() == target:
                 arguments = entry.get('arguments')
                 if arguments is None:
                     arguments = shlex.split(entry['command'])
                 return unwrap_command(arguments), directory
-        raise RuntimeError('compile database has no native world bridge command')
+        raise RuntimeError(f'compile database has no command for {sourcefile}')
     # Older Makefile build directories may predate compile-command export.
     flags_file = build / 'CMakeFiles/fallout-ce.dir/flags.make'
     if flags_file.is_file():
@@ -51,7 +52,7 @@ def compile_command(build, source):
         for variable in ('CXX_DEFINES', 'CXX_INCLUDES', 'CXX_FLAGS'):
             line = next(line for line in lines if line.startswith(variable + ' ='))
             arguments.extend(shlex.split(line.split('=', 1)[1]))
-        arguments.extend(['-c', str(source / 'src/multiplayer/network_world.cc'), '-o', 'probe.o'])
+        arguments.extend(['-c', str(target), '-o', 'probe.o'])
         return arguments, build
     for command in ninja_commands(build):
         arguments = unwrap_command(shlex.split(command))
@@ -59,9 +60,9 @@ def compile_command(build, source):
             filename = pathlib.Path(arguments[arguments.index('-c') + 1])
             if not filename.is_absolute():
                 filename = build / filename
-            if filename.resolve() == source / 'src/multiplayer/network_world.cc':
+            if filename.resolve() == target:
                 return arguments, build
-    raise RuntimeError('could not locate native world bridge compilation')
+    raise RuntimeError(f'could not locate compilation for {sourcefile}')
 
 
 def link_command(build):

@@ -228,6 +228,12 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_map_exit_preflight.py"
                     "${CMAKE_CURRENT_BINARY_DIR}")
             set_tests_properties(native-map-exit-preflight PROPERTIES TIMEOUT 240)
+
+            add_test(NAME native-worldmap-disconnect
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_worldmap_disconnect.py"
+                    "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(native-worldmap-disconnect PROPERTIES TIMEOUT 360)
         endif()
     endif()
 endif()

@@ -90,10 +90,13 @@ protocol has version **1**, with its own compatibility tag and configured count.
 - Runtime liveness, local feedback, combat ownership, giving/trading and journal
   output use the assigned local player and full roster. Journal `players` and
   `local_player_id` remove the guest-2 assumption while retaining legacy fields.
+- If a guest controlling approved world-map travel disconnects, the host takes
+  over the route even while other guests remain connected. Losing an observer
+  leaves the current controller in charge.
 
 ## Verification
 
-The enabled build has **14 CTest gates**; the disabled configuration passes
+The enabled build has **15 CTest gates**; the disabled configuration passes
 **7**. These include actual TLS admission, character roster exchange and gameplay
 streams, command attribution and replay, per-peer failure/recovery, spoofed and
 unpublished acknowledgements, bounded story completion, exact save roster
@@ -111,6 +114,12 @@ without reaching map I/O. A valid-inventory control still executes the native
 wake callback and reaches one stubbed map read; real map travel is covered by
 the separate multi-process fixture. The probe cleans its temporary compiler
 outputs and supports Makefile and Ninja builds.
+
+The world-map disconnect probe runs actual runtime ingress and the native world
+executor with four loopback peers. It checks controller-three and controller-four
+loss, observer loss, preserved route/proposer/actor state and exactly one host
+takeover event. The host can then change or close the route; the former controller
+cannot. It stops before the next simulation tick and does not exercise the map UI.
 
 Native tests use isolated profiles, installed data and separate Xvfb processes.
 Drivers pin the host fingerprint, compare every final peer digest, and require

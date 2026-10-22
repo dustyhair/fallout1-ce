@@ -2121,6 +2121,12 @@ void networkRuntimeBackgroundProcess()
                 networkWorldDialogueSetConnected(id, connected);
                 networkWorldDirectTradeSetConnected(id, connected);
             }
+            // A roster host stays Ready when only its guest controller drops.
+            if (configuredPlayers > 2) {
+                auto controller = networkWorldCombatOwner(networkWorldWorldMapControllerActor());
+                if (controller.has_value() && *controller != kHostPlayerId && !lobby.peerConnected(*controller))
+                    networkWorldHostTakeOverWorldMapTravel();
+            }
             networkWorldCombatTick();
             if (companionCombatRunning && isInCombat()
                 && combat_whose_turn() == networkWorldPlayerActor(kHostPlayerId)
