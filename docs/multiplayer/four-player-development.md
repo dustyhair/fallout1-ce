@@ -110,6 +110,11 @@ covering detached object writes, midnight dispatch, native party leadership and
 roster gameplay transport. All 23 Python tool tests pass. Invalid or duplicate player counts and
 multiplayer flags in the disabled build fail explicitly.
 
+The TLS roster suite also overlaps recovery for players two and three, then
+players three and four, while the other guest submits gameplay. Different
+cursors, reversed checkpoint delivery and delayed acknowledgements remain
+independent, and every stream returns to the same authoritative boundary.
+
 The registered map-exit conservation probe compiles the actual native world
 bridge against the current game objects. Rejected three- and four-player
 transitions preserve actor bytes, queue records and native registry/context

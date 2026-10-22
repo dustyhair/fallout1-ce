@@ -486,6 +486,126 @@ void testTargetedCompleteSnapshotRecovery()
         "snapshot recovery never impersonates another guest acknowledgement");
 }
 
+void testOverlappingIndependentRecoveries()
+{
+    Party party;
+    auto wave = [&](PlayerId first, PlayerId second, PlayerId healthy) {
+        const std::uint64_t baseline = party.host.latestAuthoritativeEvent().value;
+        auto publishNativeEffect = [&](unsigned offset) {
+            GameEvent equipment;
+            equipment.causedBy = CommandSequence { offset };
+            equipment.payload = EquipmentChangedEvent { EntityId { 4 } };
+            expect(party.host.publishDeferredEvent(equipment), "overlapping recovery creates native snapshot boundary");
+            std::array<bool, 3> received {};
+            expect(waitUntil([&] {
+                party.poll();
+                for (std::size_t index = 0; index < party.guests.size(); ++index) {
+                    if (received[index]) continue;
+                    auto& guest = party.guests[index];
+                    if (auto event = guest.takePeerEvent()) {
+                        expect(event->sequence.value == baseline + offset, "each stream receives the same native boundary");
+                        received[index] = true;
+                        if (guest.localPlayerId() == healthy
+                            || (guest.localPlayerId() == second && offset == 1))
+                            expect(guest.confirmPeerEventApplied(event->sequence), "selected stream advances only its own cursor");
+                    }
+                }
+            }, [&] { return received[0] && received[1] && received[2]; }), "all independent streams receive native effects");
+        };
+        publishNativeEffect(1);
+        publishNativeEffect(2);
+        expect(waitUntil([&] { party.poll(); }, [&] {
+            return party.host.acknowledgedEvent(healthy).value == baseline + 2
+                && party.host.acknowledgedEvent(second).value == baseline + 1;
+        }), "different applied cursors settle before overlapping recovery");
+        expect(party.host.acknowledgedEvent(first).value == baseline, "first recovering stream retains its older cursor");
+        expect(party.guest(first).requestRecovery(EventSequence { baseline })
+            && party.guest(second).requestRecovery(EventSequence { baseline + 1 }),
+            "two authenticated streams request recovery before either is completed");
+        std::vector<PeerRecoveryRequest> requests;
+        expect(waitUntil([&] {
+            party.poll();
+            while (auto request = party.host.takePeerRecoveryRequest()) requests.push_back(*request);
+        }, [&] { return requests.size() == 2; }), "host retains both independently attributed recovery requests");
+        for (const auto& request : requests) {
+            expect((request.playerId == first && request.lastApplied.value == baseline)
+                    || (request.playerId == second && request.lastApplied.value == baseline + 1),
+                "overlapping request cursors remain attached to their authenticated players");
+        }
+        expect(requests[0].playerId != requests[1].playerId
+            && party.guest(first).recoveryInProgress() && party.guest(second).recoveryInProgress(),
+            "both distinct recoveries remain pending concurrently");
+        expect(party.guest(healthy).sendLocalFacing(2), "healthy observer submits gameplay during both recoveries");
+        std::optional<GameCommand> command;
+        expect(waitUntil([&] { party.poll(); command = party.host.takePeerCommand(); },
+                   [&] { return command.has_value(); }), "healthy observer command reaches authority without waiting for recovery");
+        expect(command->playerId == healthy && command->actorId == EntityId { healthy.value },
+            "healthy observer command preserves authenticated attribution");
+        AuthoritativeCommandResult outcome;
+        outcome.result = { command->sequence, CommandStatus::Accepted, CommandRejection::None, {}, 0 };
+        outcome.event = GameEvent { {}, command->sequence, ActorFacingChangedEvent { command->actorId, 2 } };
+        expect(party.host.sendCommandOutcome(healthy, outcome), "healthy observer result is independently targeted");
+        std::optional<CommandResult> result;
+        expect(waitUntil([&] { party.poll(); result = party.guest(healthy).takeCommandResult(); },
+                   [&] { return result.has_value(); }), "healthy observer receives result while other recoveries remain pending");
+        expect(result->commandSequence == command->sequence && result->status == CommandStatus::Accepted,
+            "healthy observer receives exactly its own accepted result");
+        expect(party.host.sendRecovery(second, EventSequence { baseline + 1 }, party.checkpoint()),
+            "second requested recovery is completed first on its own stream");
+        std::optional<WorldSnapshot> secondSnapshot;
+        expect(waitUntil([&] {
+            party.poll();
+            if (!secondSnapshot) secondSnapshot = party.guest(second).takePeerSnapshot();
+        }, [&] { return secondSnapshot.has_value() && !party.guest(second).recoveryInProgress(); }),
+            "second guest receives its complete checkpoint without completing first guest recovery");
+        expect(secondSnapshot->actors.size() == 4 && secondSnapshot->lastIncludedEvent.value == baseline + 3
+            && party.guest(first).recoveryInProgress() && !party.guest(first).takePeerSnapshot().has_value(),
+            "first guest cannot consume another stream's recovery checkpoint or completion");
+        expect(party.host.sendLocalFacing(3), "authority continues between independently completed recoveries");
+        expect(party.host.sendRecovery(first, EventSequence { baseline }, party.checkpoint()),
+            "older request receives a newer complete checkpoint on its own stream");
+        std::optional<WorldSnapshot> firstSnapshot;
+        expect(waitUntil([&] {
+            party.poll();
+            if (!firstSnapshot) firstSnapshot = party.guest(first).takePeerSnapshot();
+        }, [&] { return firstSnapshot.has_value() && !party.guest(first).recoveryInProgress(); }),
+            "first guest receives its own later checkpoint and completion");
+        expect(firstSnapshot->actors.size() == 4 && firstSnapshot->lastIncludedEvent.value == baseline + 4
+            && !party.guest(second).takePeerSnapshot().has_value()
+            && !party.guest(healthy).takePeerSnapshot().has_value(),
+            "targeted recovery snapshots never leak to the recovered or healthy observer streams");
+        expect(party.guest(first).confirmSnapshotApplied(firstSnapshot->lastIncludedEvent),
+            "first guest acknowledges its newer complete checkpoint");
+        expect(waitUntil([&] { party.poll(); }, [&] {
+            return party.host.acknowledgedEvent(first).value == baseline + 4;
+        }), "first checkpoint acknowledgement reaches its authenticated host cursor");
+        expect(party.host.acknowledgedEvent(second).value == baseline + 1
+            && party.host.acknowledgedEvent(healthy).value == baseline + 2,
+            "newer acknowledgement cannot satisfy either other stream's pending application");
+        expect(party.guest(second).confirmSnapshotApplied(secondSnapshot->lastIncludedEvent),
+            "second guest acknowledges its older complete checkpoint independently");
+        expect(waitUntil([&] { party.poll(); }, [&] {
+            return party.host.acknowledgedEvent(second).value == baseline + 3;
+        }), "older independent acknowledgement neither overwrites nor satisfies the newer peer cursor");
+        expect(party.host.acknowledgedEvent(first).value == baseline + 4,
+            "out-of-order peer acknowledgements preserve the already newer cursor");
+        expect(waitUntil([&] {
+            party.poll();
+            for (PlayerId id : { second, healthy }) {
+                while (auto event = party.guest(id).takePeerEvent())
+                    expect(party.guest(id).confirmPeerEventApplied(event->sequence), "remaining healthy events apply after recovery");
+            }
+        }, [&] {
+            return party.host.acknowledgedEvent(second).value == baseline + 4
+                && party.host.acknowledgedEvent(healthy).value == baseline + 4;
+        }), "both recovered peers and healthy observer return to one canonical boundary");
+        expect(party.host.state() == NetworkLobbyState::Ready && party.host.connectedPeerIds().size() == 3,
+            "overlapping recoveries retain all three independent TLS streams");
+    };
+    wave(PlayerId { 2 }, PlayerId { 3 }, PlayerId { 4 });
+    wave(PlayerId { 3 }, PlayerId { 4 }, PlayerId { 2 });
+}
+
 void testPendingCommandReconnect()
 {
     Party party;
@@ -757,6 +877,7 @@ int main()
         testRosterCredentials();
         testPregameChatHandoff();
         testTargetedCompleteSnapshotRecovery();
+        testOverlappingIndependentRecoveries();
         testPendingCommandReconnect();
         testUnpublishedAndFutureCompletionAcknowledgements();
         testDuplicateStoryAcknowledgementsDoNotStarvePeers();
