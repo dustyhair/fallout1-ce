@@ -17,7 +17,7 @@ def data_path(data_root, name):
     return exact if exact.exists() else data_root / name.upper()
 
 
-def run_fixture(binary, data_root, players, port, travel, root, reconnect=False, combat=False, rest=False, story=False, trade=False, rewards=False, encounter=False, companions=False):
+def run_fixture(binary, data_root, players, port, travel, root, reconnect=False, combat=False, rest=False, story=False, trade=False, rewards=False, encounter=False, companions=False, dialogue=0, loot=False):
     processes = []
     env = dict(os.environ, TMPDIR='/var/tmp', SDL_AUDIODRIVER='dummy',
                SDL_RENDER_DRIVER='software')
@@ -74,6 +74,10 @@ def run_fixture(binary, data_root, players, port, travel, root, reconnect=False,
                 command.append('--multiplayer-smoke-roster-encounter')
             if companions:
                 command.append('--multiplayer-smoke-roster-companions')
+            if loot:
+                command.append('--multiplayer-smoke-roster-loot')
+            if dialogue:
+                command.extend([f'--multiplayer-smoke-roster-dialogue={dialogue}', f'--agent-journal={directory}/journal.jsonl'])
             if story:
                 command.extend(['--multiplayer-smoke-native-story', f'--agent-command-file={directory}/commands'])
                 if player_id == players:
@@ -112,6 +116,7 @@ def run_fixture(binary, data_root, players, port, travel, root, reconnect=False,
             time.sleep(0.1)
 
         digests = []
+        dialogue_rounds = []
         seen_players = set()
         for expected_player, directory, process in processes:
             text = wait_for(directory, 'MULTIPLAYER_ROSTER_SMOKE_PASS', 2)
@@ -276,6 +281,57 @@ def run_fixture(binary, data_root, players, port, travel, root, reconnect=False,
                                     'human_scripts_preserved': 1, 'replica_membership': int(player_id != 1)}.items():
                     if member_state.get(name) != str(value):
                         raise RuntimeError(f'player {player_id} first-companion identity diverged at {name}: {member_state}')
+            if dialogue:
+                conversations = re.findall(rf'NATIVE_ROSTER_DIALOGUE_PASS player={player_id}\b[^\n]*', text)
+                if len(conversations) != 1:
+                    raise RuntimeError(f'player {player_id} omitted actual native dialogue proof')
+                conversation = dict(re.findall(r'(\w+)=(\d+)', conversations[0]))
+                rounds = int(conversation.get('rounds', 0))
+                dialogue_rounds.append(rounds)
+                submitted_votes = int(conversation.get('votes', 0))
+                expected_results = 0 if player_id == 1 else submitted_votes + 2 * int(player_id == dialogue)
+                for name, value in {'players': 4, 'proposer': dialogue, 'native_ui': 1,
+                                    'intro_name': 1, 'reply_name': 1, 'conversations': 2, 'targeted_results': expected_results,
+                                    'native_resolver': int(player_id == 1), 'competitive_all_four': int(player_id == 1)}.items():
+                    if conversation.get(name) != str(value):
+                        raise RuntimeError(f'player {player_id} native dialogue diverged at {name}: {conversation}')
+                votes = re.findall(rf'NATIVE_ROSTER_DIALOGUE_VOTE player={player_id}\b[^\n]*', text)
+                if rounds < 2 or len(votes) != submitted_votes or not re.search(rf'NATIVE_ROSTER_DIALOGUE_UI player={player_id}\b[^\n]*native_window=1', text):
+                    raise RuntimeError(f'player {player_id} omitted native UI rounds and authenticated votes')
+                receipts = re.findall(rf'NATIVE_ROSTER_DIALOGUE_RESULT player={player_id}\b[^\n]*', text)
+                if len(receipts) != expected_results or any('accepted=1' not in receipt for receipt in receipts):
+                    raise RuntimeError(f'player {player_id} omitted targeted native dialogue command receipts')
+                if player_id == 1:
+                    if len(re.findall(rf'NATIVE_ROSTER_DIALOGUE_TALK player={dialogue}\b[^\n]*accepted=1[^\n]*authenticated_command=1', text)) != 2:
+                        raise RuntimeError('native dialogue did not originate from the configured authenticated guest')
+                    decisions = re.findall(r'NATIVE_ROSTER_DIALOGUE_DECISION[^\n]*', text)
+                    commands = [dict(re.findall(r'(\w+)=(\d+)', command))
+                                for command in re.findall(r'NATIVE_ROSTER_DIALOGUE_COMMAND[^\n]*', text)]
+                    if (len(decisions) != rounds or int(result.get('scripts', 0)) == 0
+                            or sum('continuation=0' in decision for decision in decisions) < 2
+                            or sum('continuation=1' in decision for decision in decisions) != 1):
+                        raise RuntimeError('host omitted actual installed NPC resolver and script execution')
+                    for decision in decisions:
+                        state = dict(re.findall(r'(\w+)=(\d+)', decision))
+                        ballots = [command for command in commands if command['revision'] == state['revision']]
+                        continuation = state.get('continuation') == '1'
+                        expected_voters = {1, 2, 3} if continuation else {1, 2, 3, 4}
+                        if (state.get('voters') != '4' or state.get('split_tie') != str(int(not continuation))
+                                or state.get('native_stats') != '1' or state.get('valid') != '1'
+                                or len(ballots) != len(expected_voters) or {int(command['player']) for command in ballots} != expected_voters
+                                or any(command.get('accepted') != '1' for command in ballots)
+                                or sum(command['vote'] == state['selected'] for command in ballots) != (3 if continuation else 2)):
+                            raise RuntimeError(f'native four-player resolver omitted or misattributed a ballot: {decision}, {ballots}')
+            if loot and player_id == 1:
+                allocations = re.findall(r'NATIVE_ROSTER_LOOT_PASS[^\n]*', text)
+                if len(allocations) != 1:
+                    raise RuntimeError('host omitted bounded native loot executor proof')
+                allocation = dict(re.findall(r'(\w+)=(\d+)', allocations[0]))
+                for name, value in {'players': 4, 'actor': 4, 'caps7': 1, 'caps1': 1,
+                                    'deposit_preserves_cursor': 1, 'item_rotations': 2,
+                                    'restored': 1, 'authenticated_stream': 0}.items():
+                    if allocation.get(name) != str(value):
+                        raise RuntimeError(f'native loot fixture diverged at {name}: {allocation}')
             if reconnect and player_id == 1:
                 if not re.search(rf'MULTIPLAYER_ROSTER_RECONNECTED player={players}\b', text):
                     raise RuntimeError('host did not authenticate the disconnected roster member')
@@ -300,8 +356,10 @@ def run_fixture(binary, data_root, players, port, travel, root, reconnect=False,
                         raise RuntimeError(f'host travel lacks {invariant} proof')
         if len(set(digests)) != 1 or seen_players != set(range(1, players + 1)):
             raise RuntimeError(f'native roster identities or digests did not converge: {seen_players}, {digests}')
+        if dialogue and len(set(dialogue_rounds)) != 1:
+            raise RuntimeError(f'native dialogue round counts did not converge: {dialogue_rounds}')
         print(f'NATIVE_MULTIPLAYER_ROSTER_PASS players={players} tls_processes={len(processes)} '
-              f'travel={int(travel)} reconnect={int(reconnect)} combat={int(combat)} rest={int(rest)} story={int(story)} trade={int(trade)} rewards={int(rewards)} encounter={int(encounter)} companions={int(companions)} digest={digests[0]} guest_rules=0 root={root}', flush=True)
+              f'travel={int(travel)} reconnect={int(reconnect)} combat={int(combat)} rest={int(rest)} story={int(story)} trade={int(trade)} rewards={int(rewards)} encounter={int(encounter)} companions={int(companions)} dialogue={dialogue} loot={int(loot)} digest={digests[0]} guest_rules=0 root={root}', flush=True)
     finally:
         for _, _, process in processes:
             if process.poll() is None:
@@ -330,11 +388,13 @@ def main():
     parser.add_argument('--rewards', action='store_true', help='Publish native party XP awards, level all four characters, and reject guest awards.')
     parser.add_argument('--encounter', action='store_true', help='Run a bounded real native encounter with one authenticated attack and end turn from each of four players.')
     parser.add_argument('--companions', action='store_true', help='Apply first native companion membership on all four processes after restoring an empty native party.')
+    parser.add_argument('--loot', action='store_true', help='Run a bounded host native loot executor fixture for player 4, restoring its temporary resources before publication.')
+    parser.add_argument('--dialogue', type=int, choices=(3, 4), default=0, help='Run installed Ian dialogue initiated by guest 3 or 4, with four native windows, four tied ballots for each competitive choice and native majority for singleton continuations.')
     parser.add_argument('--story', action='store_true', help='Run one real movie inside a held resolver scope and reconnect the last player before its completion ACK.')
     parser.add_argument('--keep-profiles', action='store_true', help='Keep generated game copies after a successful run; failures are always retained.')
     args = parser.parse_args()
-    if (args.trade or args.rewards or args.encounter or args.companions) and args.players != 4:
-        parser.error('--trade, --rewards, --encounter and --companions require --players 4')
+    if (args.trade or args.rewards or args.encounter or args.companions or args.dialogue or args.loot) and args.players != 4:
+        parser.error('--trade, --rewards, --encounter, --companions, --dialogue and --loot require --players 4')
     if not 1024 <= args.port <= 65535:
         parser.error('port must be between 1024 and 65535')
     for name in ('master.dat', 'critter.dat', 'fallout.cfg', 'data'):
@@ -344,7 +404,7 @@ def main():
     print(root, flush=True)
     pinned = root / 'fallout-ce-fixture'
     shutil.copy2(args.binary.resolve(), pinned)
-    run_fixture(pinned, args.data_root.resolve(), args.players, args.port, args.travel, root, args.reconnect, args.combat, args.rest, args.story, args.trade, args.rewards, args.encounter, args.companions)
+    run_fixture(pinned, args.data_root.resolve(), args.players, args.port, args.travel, root, args.reconnect, args.combat, args.rest, args.story, args.trade, args.rewards, args.encounter, args.companions, args.dialogue, args.loot)
     if not args.keep_profiles:
         shutil.rmtree(root)
         print(f'NATIVE_ROSTER_PROFILES_REMOVED root={root}', flush=True)

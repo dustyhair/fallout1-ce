@@ -80,6 +80,7 @@
 namespace fallout {
 namespace multiplayer {
 static bool tickRosterEncounterSmoke();
+static bool tickRosterDialogueVoteSmoke();
 namespace {
 
 NetworkLaunchOptions launchOptions;
@@ -100,6 +101,8 @@ bool smokeRosterTrade = false;
 bool smokeRosterRewards = false;
 bool smokeRosterEncounter = false;
 bool smokeRosterCompanions = false;
+bool smokeRosterLoot = false;
+unsigned smokeRosterDialogueProposer = 0;
 int smokeRosterSavedSlot = -1;
 std::vector<CharacterCreationSheet> rosterSheets;
 std::vector<PlayerId> rosterSmokeFacedPlayers;
@@ -171,6 +174,46 @@ struct RosterCompanionSmokeState {
     std::array<bool, 5> replicasCompleted {};
 };
 RosterCompanionSmokeState rosterCompanionSmoke;
+constexpr unsigned kRosterDialogueAllVoters = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+struct RosterDialogueSmokeRound {
+    std::uint64_t revision = 0;
+    std::uint8_t desired = 255;
+    unsigned acceptedVoters = 0;
+    bool continuation = false;
+    bool resolved = false;
+};
+struct RosterDialogueSmokeState {
+    bool prepared = false;
+    bool published = false;
+    bool mayBegin = false;
+    bool reopenSent = false;
+    unsigned talksSubmitted = 0;
+    unsigned talksAccepted = 0;
+    unsigned conversationsCompleted = 0;
+    unsigned requestsSeen = 0;
+    bool nativeUi = false;
+    bool introName = false;
+    bool replyName = false;
+    bool completed = false;
+    bool failed = false;
+    EntityId target;
+    std::uint64_t lastVotedRevision = 0;
+    std::uint64_t continuationObservedRevision = 0;
+    unsigned votesSubmitted = 0;
+    unsigned resultsReceived = 0;
+    std::array<bool, 5> replicasCompleted {};
+    std::vector<RosterDialogueSmokeRound> rounds;
+    std::vector<CommandSequence> pendingResults;
+};
+RosterDialogueSmokeState rosterDialogueSmoke;
+
+RosterDialogueSmokeRound& rosterDialogueRound(std::uint64_t revision)
+{
+    for (auto& round : rosterDialogueSmoke.rounds)
+        if (round.revision == revision) return round;
+    rosterDialogueSmoke.rounds.push_back({ revision });
+    return rosterDialogueSmoke.rounds.back();
+}
 ReconnectTokenRegistry reconnectTokens;
 NetworkBootstrapState reportedState = NetworkBootstrapState::Disabled;
 std::optional<CharacterCreationSheet> pendingLocalSheet;
@@ -873,6 +916,17 @@ void presentPendingGameChatMessages()
         if (smokeRosterCompanions && message->playerId.value >= 2 && message->playerId.value <= 4
             && message->text == "Roster companion replicas are complete")
             rosterCompanionSmoke.replicasCompleted[message->playerId.value] = true;
+        if (smokeRosterDialogueProposer != 0) {
+            unsigned long long continuationRevision = 0;
+            if (message->playerId == PlayerId { 4 }
+                && std::sscanf(message->text.c_str(), "Roster dialogue continuation %llu", &continuationRevision) == 1)
+                rosterDialogueSmoke.continuationObservedRevision = continuationRevision;
+            if (message->playerId == kHostPlayerId && message->text == "Roster dialogue may begin")
+                rosterDialogueSmoke.mayBegin = true;
+            if (message->playerId.value >= 2 && message->playerId.value <= 4
+                && message->text == "Roster dialogue replicas are complete")
+                rosterDialogueSmoke.replicasCompleted[message->playerId.value] = true;
+        }
         presentGameChatMessage(*message, "incoming");
     }
 }
@@ -1798,6 +1852,27 @@ void observeRosterRewardSmokeEvent(const PartyExperienceAwardedEvent& award)
 
 void observeRosterSmokeCommand(const GameCommand& command, const AuthoritativeCommandResult& outcome)
 {
+    if (smokeRosterDialogueProposer != 0) {
+        if (const auto* vote = std::get_if<DialogueVoteCommand>(&command.payload)) {
+            auto& round = rosterDialogueRound(vote->revision);
+            const unsigned id = command.playerId.value;
+            if (id < 1 || id > 4 || outcome.result.status != CommandStatus::Accepted
+                || (round.acceptedVoters & (1u << id)) != 0)
+                rosterDialogueSmoke.failed = true;
+            else round.acceptedVoters |= 1u << id;
+            std::fprintf(stderr, "NATIVE_ROSTER_DIALOGUE_COMMAND player=%u sequence=%llu revision=%llu vote=%u accepted=%d host_executor=1\n",
+                id, static_cast<unsigned long long>(command.sequence.value),
+                static_cast<unsigned long long>(vote->revision), vote->option,
+                outcome.result.status == CommandStatus::Accepted);
+        } else if (const auto* talk = std::get_if<TalkCommand>(&command.payload)) {
+            const bool accepted = command.playerId.value == smokeRosterDialogueProposer
+                && talk->targetId == rosterDialogueSmoke.target && outcome.result.status == CommandStatus::Accepted;
+            if (accepted) ++rosterDialogueSmoke.talksAccepted;
+            rosterDialogueSmoke.failed = rosterDialogueSmoke.failed || !accepted;
+            std::fprintf(stderr, "NATIVE_ROSTER_DIALOGUE_TALK player=%u accepted=%d target=%u authenticated_command=1\n",
+                command.playerId.value, accepted, talk->targetId.value);
+        }
+    }
     if (smokeRosterEncounter && rosterEncounterSmoke.running
         && (std::holds_alternative<AttackCommand>(command.payload)
             || std::holds_alternative<EndTurnCommand>(command.payload))) {
@@ -2485,6 +2560,16 @@ void networkRuntimeBackgroundProcess()
             lastSentLocalRotation = localActor->rotation;
         }
         while (std::optional<CommandResult> result = lobby.takeCommandResult()) {
+            if (smokeRosterDialogueProposer != 0 && std::find(rosterDialogueSmoke.pendingResults.begin(),
+                    rosterDialogueSmoke.pendingResults.end(), result->commandSequence)
+                    != rosterDialogueSmoke.pendingResults.end()) {
+                if (result->status != CommandStatus::Accepted) rosterDialogueSmoke.failed = true;
+                ++rosterDialogueSmoke.resultsReceived;
+                std::fprintf(stderr, "NATIVE_ROSTER_DIALOGUE_RESULT player=%u sequence=%llu accepted=%d targeted=1\n",
+                    networkRuntimePresentedPlayerId().value,
+                    static_cast<unsigned long long>(result->commandSequence.value),
+                    result->status == CommandStatus::Accepted);
+            }
             if (smokeRosterEncounter && std::find(rosterEncounterSmoke.pendingResults.begin(),
                     rosterEncounterSmoke.pendingResults.end(), result->commandSequence)
                     != rosterEncounterSmoke.pendingResults.end()) {
@@ -2578,6 +2663,7 @@ void networkRuntimeBackgroundProcess()
                 applied = networkWorldApplyPeerSharedModal(*modal);
             } else if (const auto* requested = std::get_if<DialogueRequestedEvent>(&event->payload)) {
                 applied = networkWorldApplyPeerDialogueRequested(*requested);
+                if (applied && smokeRosterDialogueProposer != 0) ++rosterDialogueSmoke.requestsSeen;
             } else if (const auto* vote = std::get_if<DialogueVoteRecordedEvent>(&event->payload)) {
                 applied = networkWorldApplyPeerDialogueVote(*vote);
                 if (isDialogueSmokeScenario() && applied) {
@@ -2933,6 +3019,11 @@ void networkRuntimeBackgroundProcess()
         rosterEncounterSmoke.failed = true;
         if (launchOptions.mode == NetworkLaunchMode::Host && isInCombat()) combat_over_from_load();
     }
+    if (smokeRosterDialogueProposer != 0 && !tickRosterDialogueVoteSmoke()) {
+        rosterDialogueSmoke.failed = true;
+        if (launchOptions.mode == NetworkLaunchMode::Host && networkWorldPhase() == SessionPhase::Dialogue)
+            networkWorldEndDialogue();
+    }
     networkRuntimeProcessPartyDefeat();
     reportAgentWorldState();
     reportLobbyStatus();
@@ -2955,6 +3046,7 @@ bool startConfiguredRuntime()
     rosterRewardSmoke = {};
     rosterEncounterSmoke = {};
     rosterCompanionSmoke = {};
+    rosterDialogueSmoke = {};
     if (configuredPlayers > 2 && launchOptions.mode == NetworkLaunchMode::Host) {
         if (!rosterBootstrap.start(launchOptions.port, digest, sessionId, 5000, configuredPlayers)
             || !rosterLobby.startHost(sessionId, configuredPlayers)) {
@@ -3048,7 +3140,8 @@ bool networkRuntimeConfigure(int argc, char** argv)
     smokeTestEnabled = false;
     smokeNativeRoster = smokeNativeRosterTravel = false;
     smokeRosterSave = smokeRosterReconnect = smokeRosterCombat = smokeRosterRest = smokeRosterTrade = false;
-    smokeRosterRewards = smokeRosterEncounter = smokeRosterCompanions = false;
+    smokeRosterRewards = smokeRosterEncounter = smokeRosterCompanions = smokeRosterLoot = false;
+    smokeRosterDialogueProposer = 0;
     smokeRosterSavedSlot = -1;
     smokeScenario = SmokeScenario::Movement;
     smokeNativeInventoryDefeat = smokeNativeInventoryDefeatTriggered = false;
@@ -3116,6 +3209,12 @@ bool networkRuntimeConfigure(int argc, char** argv)
             smokeRosterEncounter = true;
         } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-companions") == 0) {
             smokeRosterCompanions = true;
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-loot") == 0) {
+            smokeRosterLoot = true;
+        } else if (argv[index] != nullptr
+            && (std::strcmp(argv[index], "--multiplayer-smoke-roster-dialogue=3") == 0
+                || std::strcmp(argv[index], "--multiplayer-smoke-roster-dialogue=4") == 0)) {
+            smokeRosterDialogueProposer = static_cast<unsigned>(argv[index][std::strlen(argv[index]) - 1] - '0');
         } else if (argv[index] != nullptr && std::strncmp(argv[index], "--multiplayer-smoke-roster-saved-slot=", 38) == 0) {
             const std::string slot = std::string(argv[index]).substr(38);
             if (slot.size() != 1 || slot[0] < '0' || slot[0] > '9') return false;
@@ -3440,7 +3539,7 @@ bool networkRuntimeSmokeTestPipboyScreensaver()
 
 const char* networkRuntimeSmokeTestMap()
 {
-    if (smokeRosterCompanions) return "ShadyW.map";
+    if (smokeRosterCompanions || smokeRosterDialogueProposer != 0) return "ShadyW.map";
     if (smokeScenario == SmokeScenario::TypedStairsIndependent
         || smokeScenario == SmokeScenario::TypedStairsCrossMap) {
         return "ChilDrn2.map";
@@ -6392,6 +6491,160 @@ static bool tickRosterRewardSmoke(bool hostMayAward)
     return !smoke.failed;
 }
 
+static bool tickRosterDialogueVoteSmoke()
+{
+    auto& smoke = rosterDialogueSmoke;
+    if (smoke.failed || smoke.completed || !networkWorldActive()) return !smoke.failed;
+    const auto* presentation = networkWorldDialoguePresentation();
+    if (networkWorldPhase() != SessionPhase::Dialogue || presentation == nullptr || !dialog_active()) return true;
+    auto talkerId = networkWorldFindEntity(networkWorldPlayerActor(PlayerId { smokeRosterDialogueProposer }));
+    if (!talkerId.has_value() || presentation->actorId != *talkerId || presentation->targetId != smoke.target
+        || presentation->options.empty()) return false;
+    if (presentation->revision == smoke.lastVotedRevision) return true;
+    if (smoke.votesSubmitted >= 10) return false;
+    const auto local = networkRuntimePresentedPlayerId();
+    if (!smoke.nativeUi) {
+        smoke.nativeUi = true;
+        std::fprintf(stderr, "NATIVE_ROSTER_DIALOGUE_UI player=%u proposer=%u native_window=1\n", local.value, smokeRosterDialogueProposer);
+    }
+    const auto* talker = playerStateForActor(networkWorldPlayerActor(PlayerId { smokeRosterDialogueProposer }));
+    if (talker == nullptr) return false;
+    if (presentation->options.size() == 1 && local.value != 4
+        && smoke.continuationObservedRevision != presentation->revision) return true;
+    if (launchOptions.mode == NetworkLaunchMode::Host) {
+        std::fprintf(stderr, "NATIVE_ROSTER_DIALOGUE_REPLY revision=%llu text=%s\n",
+            static_cast<unsigned long long>(presentation->revision), presentation->reply.c_str());
+        for (std::size_t index = 0; index < presentation->options.size(); ++index)
+            std::fprintf(stderr, "NATIVE_ROSTER_DIALOGUE_OPTION revision=%llu index=%zu text=%s\n",
+                static_cast<unsigned long long>(presentation->revision), index, presentation->options[index].c_str());
+    }
+    auto correctName = [&](const std::string& text) {
+        if (text.find(talker->name) == std::string::npos) return false;
+        for (unsigned id = 1; id <= 4; ++id) {
+            if (id == smokeRosterDialogueProposer) continue;
+            auto* other = playerStateForActor(networkWorldPlayerActor(PlayerId { id }));
+            if (other == nullptr || text.find(other->name) != std::string::npos) return false;
+        }
+        return true;
+    };
+    std::uint8_t desired = static_cast<std::uint8_t>(presentation->options.size() - 1);
+    bool intro = false;
+    const bool needsIntroduction = !smoke.introName;
+    for (std::size_t index = 0; index < presentation->options.size(); ++index) {
+        if (presentation->options[index].find("I'm Roster Player ") == std::string::npos) continue;
+        if (!correctName(presentation->options[index])) return false;
+        smoke.introName = true;
+        if (needsIntroduction) {
+            intro = true;
+            desired = static_cast<std::uint8_t>(index);
+        }
+        break;
+    }
+    if (presentation->reply.rfind("So, ", 0) == 0 || presentation->reply.rfind("What can I do for you, ", 0) == 0) {
+        if (!correctName(presentation->reply)) return false;
+        smoke.replyName = true;
+    }
+    if (!intro) {
+        for (const char* phrase : { "nothing", "thanks", "goodbye", "bye", "never mind", "sorry to hear", "what do you do" }) {
+            bool found = false;
+            for (std::size_t index = 0; index < presentation->options.size(); ++index) {
+                std::string option = presentation->options[index];
+                std::transform(option.begin(), option.end(), option.begin(), [](unsigned char ch) { return std::tolower(ch); });
+                if (option.find(phrase) == std::string::npos) continue;
+                desired = static_cast<std::uint8_t>(index);
+                found = true;
+                break;
+            }
+            if (found) break;
+        }
+    }
+    auto& round = rosterDialogueRound(presentation->revision);
+    round.desired = desired;
+    round.continuation = presentation->options.size() == 1;
+    // A single native [More] choice settles at three votes. Player 4 observes
+    // it without racing a fourth command against the resolved presentation.
+    smoke.lastVotedRevision = presentation->revision;
+    if (round.continuation && local.value == 4) {
+        smoke.continuationObservedRevision = presentation->revision;
+        return lobby.sendChatMessage("Roster dialogue continuation " + std::to_string(presentation->revision));
+    }
+    if (launchOptions.mode == NetworkLaunchMode::Host)
+        std::fprintf(stderr, "NATIVE_ROSTER_DIALOGUE_BRANCH revision=%llu intro_name=%d reply_name=%d desired=%u text=%s\n",
+            static_cast<unsigned long long>(presentation->revision), smoke.introName, smoke.replyName,
+            desired, presentation->options[desired].c_str());
+    const auto option = local.value >= 3 ? desired
+        : static_cast<std::uint8_t>((desired + 1) % presentation->options.size());
+    const auto revision = presentation->revision;
+    smoke.lastVotedRevision = revision;
+    if (launchOptions.mode == NetworkLaunchMode::Join) smoke.pendingResults.push_back(lobby.nextLocalCommandSequence());
+    if (!networkRuntimeSubmitDialogueVote(revision, option)) return false;
+    ++smoke.votesSubmitted;
+    std::fprintf(stderr, "NATIVE_ROSTER_DIALOGUE_VOTE player=%u proposer=%u revision=%llu option=%u desired=%u native_ui=1 authenticated_command=1\n",
+        local.value, smokeRosterDialogueProposer, static_cast<unsigned long long>(revision), option, desired);
+    return true;
+}
+
+static bool tickRosterDialogueSmoke(bool hostMayPrepare)
+{
+    auto& smoke = rosterDialogueSmoke;
+    if (smoke.failed || smoke.completed) return !smoke.failed;
+    const bool host = launchOptions.mode == NetworkLaunchMode::Host;
+    if (!host && (lobby.state() != NetworkLobbyState::Ready || lobby.recoveryInProgress() || !replicaWorldReady)) return true;
+    if (!isValid(smoke.target)) {
+        for (EntityId id : networkWorldDialogueSmokeTargets()) {
+            Object* candidate = networkWorldFindObject(id);
+            if (candidate != nullptr && std::strcmp(object_name(candidate), "Ian") == 0) { smoke.target = id; break; }
+        }
+        if (!isValid(smoke.target)) return false;
+    }
+    if (host && hostMayPrepare && !smoke.prepared) {
+        if (networkWorldPhase() != SessionPhase::Exploration || !networkWorldMovePartyNearDialogueTarget(smoke.target)) return false;
+        smoke.prepared = true;
+    }
+    if (host && smoke.prepared && !smoke.published) {
+        WorldSnapshot prepared;
+        if (!captureRuntimeCheckpoint(lobby.latestAuthoritativeEvent(), prepared)) return true;
+        if (!lobby.sendAuthoritativeState(prepared) || !lobby.sendChatMessage("Roster dialogue may begin")) return false;
+        smoke.published = true;
+    }
+    const auto local = networkRuntimePresentedPlayerId();
+    if (!host && local.value == smokeRosterDialogueProposer && smoke.mayBegin && smoke.talksSubmitted < 2
+        && networkWorldPhase() == SessionPhase::Exploration) {
+        Object* actor = networkWorldPlayerActor(local);
+        Object* target = networkWorldFindObject(smoke.target);
+        if (actor == nullptr || target == nullptr || obj_dist(actor, target) > 2) return true;
+        smoke.pendingResults.push_back(lobby.nextLocalCommandSequence());
+        if (!networkRuntimeSubmitLocalTalk(smoke.target)) return false;
+        ++smoke.talksSubmitted;
+        smoke.mayBegin = false;
+    }
+    if (host && smoke.published && smoke.conversationsCompleted < 2
+        && networkWorldPhase() == SessionPhase::Dialogue && networkRuntimeProcessPendingTalk())
+        ++smoke.conversationsCompleted;
+    if (host && smoke.conversationsCompleted == 1 && !smoke.reopenSent) {
+        if (!lobby.sendChatMessage("Roster dialogue may begin")) return false;
+        smoke.reopenSent = true;
+    }
+    if (!host && networkWorldPhase() == SessionPhase::Dialogue && networkWorldDialoguePresentation() != nullptr)
+        gdialog_multiplayer_guest_process();
+    if (smoke.failed) return false;
+    if (networkWorldPhase() != SessionPhase::Exploration || dialog_active() || !smoke.nativeUi
+        || !smoke.introName || !smoke.replyName || smoke.votesSubmitted < 2) return true;
+    if (host) {
+        if (smoke.talksAccepted != 2 || smoke.conversationsCompleted != 2 || smoke.rounds.size() != smoke.votesSubmitted
+            || !std::all_of(smoke.rounds.begin(), smoke.rounds.end(), [](const auto& round) {
+                   return round.resolved && round.acceptedVoters == (round.continuation
+                       ? kRosterDialogueAllVoters & ~(1u << 4) : kRosterDialogueAllVoters);
+               })) return false;
+    } else if (smoke.requestsSeen != 2
+        || smoke.resultsReceived != smoke.votesSubmitted + (local.value == smokeRosterDialogueProposer ? 2u : 0u)) return true;
+    if (!host && !lobby.sendChatMessage("Roster dialogue replicas are complete")) return false;
+    smoke.completed = true;
+    std::fprintf(stderr, "NATIVE_ROSTER_DIALOGUE_PASS player=%u players=4 proposer=%u rounds=%zu votes=%u conversations=2 native_ui=1 intro_name=1 reply_name=1 targeted_results=%u native_resolver=%d competitive_all_four=%d\n",
+        local.value, smokeRosterDialogueProposer, smoke.rounds.size(), smoke.votesSubmitted, smoke.resultsReceived, host, host);
+    return true;
+}
+
 static bool tickRosterCompanionSmoke(bool hostMayPrepare)
 {
     auto& smoke = rosterCompanionSmoke;
@@ -6598,7 +6851,8 @@ static bool runNativeRosterSmoke()
         setStatus("MULTIPLAYER ROSTER SMOKE FAILED: THREE OR FOUR PLAYERS REQUIRED");
         return false;
     }
-    if ((smokeRosterTrade || smokeRosterRewards || smokeRosterEncounter || smokeRosterCompanions) && configuredPlayers != 4) return false;
+    if ((smokeRosterTrade || smokeRosterRewards || smokeRosterEncounter || smokeRosterCompanions || smokeRosterLoot || smokeRosterDialogueProposer != 0)
+        && configuredPlayers != 4) return false;
     std::optional<MultiplayerSaveSidecar> expectedSave;
     std::vector<std::pair<PlayerId, std::uint64_t>> expectedInventories;
     if (launchOptions.mode == NetworkLaunchMode::Host && smokeRosterSavedSlot >= 0) {
@@ -6626,6 +6880,7 @@ static bool runNativeRosterSmoke()
     bool restApproved = false;
     bool restCompleted = false;
     bool storyCompleted = false;
+    bool lootCompleted = false;
     bool realtimeClockIsolated = false;
     int restStartTime = 0;
     std::size_t restPartialApprovals = 0;
@@ -6646,6 +6901,11 @@ static bool runNativeRosterSmoke()
             if (smokeRosterEncounter) {
                 sheet.primaryStats[STAT_AGILITY] = 4 + static_cast<int>(sheet.playerId.value);
                 sheet.primaryStats[STAT_LUCK] = 11 - static_cast<int>(sheet.playerId.value);
+            }
+            if (smokeRosterDialogueProposer != 0 && sheet.playerId.value >= 3) {
+                const int charismaBonus = static_cast<int>(sheet.playerId.value) - 1;
+                sheet.primaryStats[STAT_CHARISMA] += charismaBonus;
+                sheet.primaryStats[STAT_LUCK] -= charismaBonus;
             }
             sheet.taggedSkills = { SKILL_SMALL_GUNS, SKILL_FIRST_AID, SKILL_SPEECH };
             pendingLocalSheet = sheet;
@@ -6740,6 +7000,7 @@ static bool runNativeRosterSmoke()
             && !tickRosterRewardSmoke(false)) break;
         if (initialized && faceSent && smokeRosterCompanions && launchOptions.mode == NetworkLaunchMode::Join
             && !tickRosterCompanionSmoke(false)) break;
+        if (initialized && faceSent && smokeRosterDialogueProposer != 0 && !tickRosterDialogueSmoke(false)) break;
         if (smokeRosterEncounter && rosterEncounterSmoke.failed) break;
         if (initialized && faceSent && launchOptions.mode == NetworkLaunchMode::Host && !terminalRequested) {
             bool everyPlayerFaced = true;
@@ -6806,16 +7067,27 @@ static bool runNativeRosterSmoke()
             const bool encounterCompleted = !smokeRosterEncounter || (rosterEncounterSmoke.completed
                 && rosterEncounterSmoke.replicasCompleted[2] && rosterEncounterSmoke.replicasCompleted[3]
                 && rosterEncounterSmoke.replicasCompleted[4]);
-            if (everyPlayerFaced && recovered && smokeRosterCompanions && (!smokeRosterRest || restCompleted)
+            if (everyPlayerFaced && recovered && smokeRosterDialogueProposer != 0 && (!smokeRosterRest || restCompleted)
                 && (!smokeRosterTrade || rosterTradeSmoke.completed)
                 && (!smokeRosterRewards || rosterRewardSmoke.completed) && encounterCompleted
+                && !tickRosterDialogueSmoke(true)) break;
+            const bool dialogueCompleted = smokeRosterDialogueProposer == 0 || (rosterDialogueSmoke.completed
+                && rosterDialogueSmoke.replicasCompleted[2] && rosterDialogueSmoke.replicasCompleted[3]
+                && rosterDialogueSmoke.replicasCompleted[4]);
+            if (everyPlayerFaced && recovered && smokeRosterCompanions && (!smokeRosterRest || restCompleted)
+                && (!smokeRosterTrade || rosterTradeSmoke.completed)
+                && (!smokeRosterRewards || rosterRewardSmoke.completed) && encounterCompleted && dialogueCompleted
                 && !tickRosterCompanionSmoke(true)) break;
             const bool companionsCompleted = !smokeRosterCompanions || (rosterCompanionSmoke.completed
                 && rosterCompanionSmoke.replicasCompleted[2] && rosterCompanionSmoke.replicasCompleted[3]
                 && rosterCompanionSmoke.replicasCompleted[4]);
             if (everyPlayerFaced && recovered && (!smokeRosterRest || restCompleted)
                 && (!smokeRosterTrade || rosterTradeSmoke.completed)
-                && (!smokeRosterRewards || rosterRewardSmoke.completed) && encounterCompleted && companionsCompleted) {
+                && (!smokeRosterRewards || rosterRewardSmoke.completed) && encounterCompleted && dialogueCompleted && companionsCompleted) {
+                if (smokeRosterLoot && !lootCompleted) {
+                    if (!networkWorldVerifyRosterLootSmokeTest()) break;
+                    lootCompleted = true;
+                }
                 if (smokeNativeStory && !storyCompleted) {
                     storyCompleted = networkWorldRunStoryResolverSmoke([&] {
                         auto result = networkRuntimePresentStory(StoryPresentationKind::Movie, MOVIE_VEXPLD,
@@ -9767,6 +10039,29 @@ bool networkRuntimeBeginDirectTrade(EntityId otherActorId)
 
 void networkRuntimeObserveDialogueDecision(std::uint64_t revision, std::uint8_t option)
 {
+    if (smokeRosterDialogueProposer != 0) {
+        auto& round = rosterDialogueRound(revision);
+        const auto& ballots = networkWorldDialogueBallots();
+        unsigned voters = 0;
+        unsigned desiredVotes = 0;
+        const unsigned expectedVoters = round.continuation ? kRosterDialogueAllVoters & ~(1u << 4) : kRosterDialogueAllVoters;
+        bool valid = ballots.size() == 4 && round.acceptedVoters == expectedVoters && !round.resolved && option == round.desired;
+        for (const auto& ballot : ballots) {
+            const unsigned id = ballot.playerId.value;
+            if (id < 1 || id > 4 || (voters & (1u << id)) != 0 || (!ballot.option.has_value() && (!round.continuation || id != 4))) {
+                valid = false;
+                continue;
+            }
+            if (!ballot.option.has_value()) continue;
+            voters |= 1u << id;
+            if (*ballot.option == round.desired) ++desiredVotes;
+        }
+        valid = valid && voters == expectedVoters && desiredVotes == (round.continuation ? 3u : 2u);
+        round.resolved = valid;
+        rosterDialogueSmoke.failed = rosterDialogueSmoke.failed || !valid;
+        std::fprintf(stderr, "NATIVE_ROSTER_DIALOGUE_DECISION revision=%llu selected=%u voters=%zu split_tie=%d continuation=%d native_stats=1 valid=%d\n",
+            static_cast<unsigned long long>(revision), option, ballots.size(), desiredVotes == 2, round.continuation, valid);
+    }
     if (!isDialogueSmokeScenario()) return;
     const auto* presentation = networkWorldDialoguePresentation();
     if (presentation == nullptr || presentation->revision != revision) return;

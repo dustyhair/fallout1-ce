@@ -13565,6 +13565,195 @@ bool networkWorldRunRosterCombatSmokeTest()
     return true;
 }
 
+bool networkWorldVerifyRosterLootSmokeTest()
+{
+    if (worldMode != NetworkLaunchMode::Host || !networkWorldActive()
+        || session.players().playerIds().size() != 4
+        || session.phase() != SessionPhase::Exploration || isInCombat()
+        || activeSharedModal.has_value() || combatActionResolving) return false;
+    std::array<Object*, 4> actors {};
+    std::array<int, 4> originalCaps {};
+    for (unsigned index = 0; index < actors.size(); ++index) {
+        actors[index] = networkWorldPlayerActor(PlayerId { index + 1 });
+        if (actors[index] == nullptr) return false;
+        originalCaps[index] = item_caps_total(actors[index]);
+    }
+    Object* actor = actors.back();
+    Object* nativeLocal = obj_dude;
+    WorldSnapshot before;
+    if (!networkWorldCaptureSnapshot({}, before)) return false;
+    const auto beforeDigest = computeSnapshotDigest(before);
+    if (!beforeDigest) return false;
+    const auto savedDistribution = lootDistribution.state();
+    const auto savedEntities = session.entities();
+    const auto savedWorldItems = worldItems;
+    const auto savedLootTargets = activeLootTargets;
+    const auto savedLastSplit = lastSplitEntityId;
+    // A detached, unscripted corpse avoids changing any installed map actor.
+    // Its inventory and every transfer below use the native item functions.
+    Object corpse {};
+    corpse.id = -1;
+    corpse.sid = -1;
+    corpse.pid = actor->pid;
+    corpse.fid = actor->fid;
+    corpse.tile = actor->tile;
+    corpse.elevation = actor->elevation;
+    corpse.data.critter.combat.results = DAM_DEAD;
+    std::array<Object*, 8> bags {};
+    Object* depositedCapsOwner = nullptr;
+    bool restored = false;
+    auto restore = [&]() {
+        bool success = true;
+        activeLootTargets = savedLootTargets;
+        // A partial native move transfers the original money object and
+        // leaves a copied remainder behind. Return that original object to
+        // its exact holder before restoring balances and registry bindings.
+        if (depositedCapsOwner != nullptr) {
+            for (int index = 0; index < corpse.data.inventory.length; ++index) {
+                Object* item = corpse.data.inventory.items[index].item;
+                if (item->pid == PROTO_ID_MONEY) {
+                    if (item_move_force(&corpse, depositedCapsOwner, item,
+                            item_count(&corpse, item)) != 0) success = false;
+                    break;
+                }
+            }
+        }
+        for (Object* bag : bags) {
+            if (bag == nullptr) continue;
+            if (bag->owner != nullptr && item_remove_mult(bag->owner, bag, 1) != 0) success = false;
+            if (bag->owner == nullptr && obj_erase_object(bag, nullptr) != 0) success = false;
+        }
+        for (unsigned index = 0; index < actors.size(); ++index) {
+            if (item_caps_adjust(actors[index], originalCaps[index] - item_caps_total(actors[index])) != 0)
+                success = false;
+        }
+        if (item_caps_adjust(&corpse, -item_caps_total(&corpse)) != 0) success = false;
+        if (corpse.data.inventory.length != 0) success = false;
+        mem_free(corpse.data.inventory.items);
+        corpse.data.inventory = {};
+        session.entities() = savedEntities;
+        worldItems = savedWorldItems;
+        lastSplitEntityId = savedLastSplit;
+        if (lootDistribution.restore(savedDistribution) != LootDistributionError::None) success = false;
+        WorldSnapshot after;
+        if (!networkWorldCaptureSnapshot({}, after)) return false;
+        const auto afterDigest = computeSnapshotDigest(after);
+        return success && afterDigest && beforeDigest.digest.overall == afterDigest.digest.overall
+            && obj_dude == nativeLocal && localPlayerActor() == nativeLocal;
+    };
+    struct RestoreLootFixture {
+        decltype(restore)& callback;
+        bool& result;
+        ~RestoreLootFixture() { result = callback(); }
+    };
+    const char* gate = "prepare";
+    bool passed = false;
+    {
+        RestoreLootFixture cleanup { restore, restored };
+        passed = [&]() {
+            if (lootDistribution.begin(session.players().playerIds()) != LootDistributionError::None
+                || !session.entities().registerObject(&corpse)
+                || item_caps_adjust(&corpse, 8) != 0) return false;
+            for (Object*& bag : bags) {
+                // Empty native containers never stack, preserving each item's
+                // identity through both complete priority rotations.
+                if (obj_pid_new(&bag, 211) != 0 || bag == nullptr
+                    || obj_disconnect(bag, nullptr) != 0 || item_add_force(&corpse, bag, 1) != 0) return false;
+            }
+            if (!registerUntrackedInventory(&corpse)) return false;
+            activeLootTargets[actor] = &corpse;
+            CommandProcessor processor;
+            std::uint64_t sequence = 0;
+            auto transfer = [&](Object* source, Object* destination, Object* item, unsigned quantity) {
+                GameCommand command;
+                command.playerId = PlayerId { 4 };
+                command.actorId = session.playerActorId(command.playerId);
+                command.sequence = CommandSequence { ++sequence };
+                command.expectedPhase = session.phase();
+                command.expectedPhaseRevision = session.phaseRevision();
+                command.payload = InventoryTransferCommand {
+                    session.entities().findEntity(source).value_or(EntityId {}),
+                    session.entities().findEntity(destination).value_or(EntityId {}),
+                    session.entities().findEntity(item).value_or(EntityId {}), quantity,
+                    static_cast<std::uint32_t>(item_count(source, item)), {},
+                };
+                // A separate real processor preserves the runtime's sequence
+                // history. This fixture does not impersonate a network stream.
+                return processor.process(command, session, commandExecutor);
+            };
+            std::function<Object*(Object*)> money = [&](Object* owner) -> Object* {
+                for (int index = 0; index < owner->data.inventory.length; ++index) {
+                    Object* item = owner->data.inventory.items[index].item;
+                    if (item->pid == PROTO_ID_MONEY) return item;
+                    if (item_get_type(item) == ITEM_TYPE_CONTAINER) {
+                        if (Object* nested = money(item)) return nested;
+                    }
+                }
+                return nullptr;
+            };
+            auto balances = [&](const std::array<int, 4>& added) {
+                for (unsigned index = 0; index < actors.size(); ++index) {
+                    if (item_caps_total(actors[index]) != originalCaps[index] + added[index]) return false;
+                }
+                return true;
+            };
+            gate = "caps7";
+            Object* caps = money(&corpse);
+            if (caps == nullptr) return false;
+            auto seven = transfer(&corpse, actor, caps, 7);
+            const auto* split = seven.event.has_value() ? std::get_if<CapsDistributedEvent>(&seven.event->payload) : nullptr;
+            if (seven.result.status != CommandStatus::Accepted || split == nullptr
+                || split->actorId != session.playerActorId(PlayerId { 4 }) || split->caps != 7
+                || split->shares.size() != 4 || !balances({ 2, 2, 2, 1 })
+                || item_caps_total(&corpse) != 1 || lootDistribution.state().nextCapExtraIndex != 3) return false;
+            for (unsigned index = 0; index < actors.size(); ++index) {
+                if (split->shares[index].playerId != PlayerId { index + 1 }
+                    || split->shares[index].actorId != session.playerActorId(PlayerId { index + 1 })
+                    || split->shares[index].caps != (index == 3 ? 1u : 2u)) return false;
+            }
+            gate = "caps1";
+            auto one = transfer(&corpse, actor, money(&corpse), 1);
+            const auto* last = one.event.has_value() ? std::get_if<CapsDistributedEvent>(&one.event->payload) : nullptr;
+            if (one.result.status != CommandStatus::Accepted || last == nullptr || last->shares.size() != 4
+                || last->shares[3].caps != 1 || !balances({ 2, 2, 2, 2 })
+                || item_caps_total(&corpse) != 0 || lootDistribution.state().nextCapExtraIndex != 0) return false;
+            gate = "deposit";
+            auto depositCursor = lootDistribution.state();
+            depositCursor.nextCapExtraIndex = 2;
+            depositCursor.nextLootPriorityIndex = 3;
+            if (lootDistribution.restore(depositCursor) != LootDistributionError::None) return false;
+            caps = money(actor);
+            if (caps == nullptr) return false;
+            depositedCapsOwner = caps->owner;
+            auto deposit = transfer(caps->owner, &corpse, caps, 1);
+            if (deposit.result.status != CommandStatus::Accepted || !deposit.event.has_value()
+                || !std::holds_alternative<InventoryTransferredEvent>(deposit.event->payload)
+                || !balances({ 2, 2, 2, 1 }) || item_caps_total(&corpse) != 1
+                || lootDistribution.state().nextCapExtraIndex != 2
+                || lootDistribution.state().nextLootPriorityIndex != 3) return false;
+            if (lootDistribution.begin(session.players().playerIds()) != LootDistributionError::None) return false;
+            gate = "item_rotations";
+            for (unsigned index = 0; index < bags.size(); ++index) {
+                auto taken = transfer(&corpse, actor, bags[index], 1);
+                const auto* moved = taken.event.has_value()
+                    ? std::get_if<InventoryTransferredEvent>(&taken.event->payload) : nullptr;
+                const unsigned recipient = index % actors.size();
+                if (taken.result.status != CommandStatus::Accepted || moved == nullptr
+                    || moved->actorId != session.playerActorId(PlayerId { 4 })
+                    || moved->destinationId != session.playerActorId(PlayerId { recipient + 1 })
+                    || bags[index]->owner != actors[recipient]
+                    || lootDistribution.state().nextLootPriorityIndex != (index + 1) % actors.size()
+                    || lootDistribution.state().nextCapExtraIndex != 0) return false;
+            }
+            return obj_dude == nativeLocal && localPlayerActor() == nativeLocal;
+        }();
+    }
+    std::fprintf(stderr,
+        "NATIVE_ROSTER_LOOT_%s players=4 actor=4 caps7=%d caps1=%d deposit_preserves_cursor=%d item_rotations=%d restored=%d authenticated_stream=0 gate=%s\n",
+        passed && restored ? "PASS" : "FAIL", passed, passed, passed, passed ? 2 : 0, restored, gate);
+    return passed && restored;
+}
+
 bool networkWorldRunRosterSmokeTest(bool mapTravel)
 {
     const auto ids = networkWorldPlayerIds();

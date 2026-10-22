@@ -184,6 +184,22 @@ execute the real membership path, every process retains its own party leader,
 human object/script IDs survive, and guests execute no scripts, attacks or RNG.
 This does not replace dialogue-based companion recruitment acceptance.
 
+Native dialogue runs with either player three or player four initiating two
+actual Ian conversations. Every process opens the native dialogue window and
+observes that guest's name in the introduction and subsequent greeting. Five
+competitive rounds collect all four authenticated ballots in 2–2 splits and
+resolve using native character stats. A single-option continuation uses the
+normal three-vote majority. Targeted results, round counts and final digests
+agree; guests execute no rules.
+
+The bounded native loot fixture uses player four's acting context and the real
+host command processor. Seven corpse caps split 2/2/2/1, the next cap goes to
+player four, and eight native items complete two ownership rotations across all
+four players. A deposit preserves nonzero distribution cursors. Cleanup restores
+the initial snapshot digest. These commands bypass authenticated guest streams;
+the surrounding four-process run checks final convergence, rather than loot UI
+or per-transfer replica delivery.
+
 Four independent native processes also pass one real movie, player-4
 authenticated reconnect before its completion acknowledgement, the four-player
 story barrier and the final Ending handshake. The fixture holds the native
@@ -197,7 +213,7 @@ Reproduce native fixtures with:
 python3 tools/test_native_multiplayer_roster.py \
   build-four-player/fallout-ce /path/to/isolated-fallout-data \
   --players 4 --travel --reconnect --combat --encounter --companions \
-  --rest --trade --rewards --story
+  --rest --trade --rewards --dialogue 4 --loot --story
 python3 tools/test_native_multiplayer_roster_save.py \
   build-four-player/fallout-ce /path/to/isolated-fallout-data \
   --players 4 --travel --real-item-script
