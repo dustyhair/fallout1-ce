@@ -492,9 +492,13 @@ int queue_process()
     int time = game_time();
     int v1 = 0;
 
-    while (queue != NULL) {
+    while (true) {
+        // Native callbacks can stop for obj_dude while returning zero for a
+        // peer or a scripted death. Apply the shared defeat policy between
+        // callbacks so another due event cannot damage players after defeat.
+        if (multiplayer::networkWorldActive() && multiplayer::networkWorldPartyDefeated()) return 1;
         QueueListNode* queueListNode = queue;
-        if (time < queueListNode->time || v1 != 0) {
+        if (queueListNode == nullptr || time < queueListNode->time || v1 != 0) {
             break;
         }
 
