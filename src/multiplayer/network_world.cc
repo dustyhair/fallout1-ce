@@ -13414,10 +13414,42 @@ bool networkWorldRunPartyExperienceSmokeTest()
 
 bool networkWorldRunRosterCombatSmokeTest()
 {
-    if (worldMode != NetworkLaunchMode::Host || !networkWorldActive()
-        || session.phase() != SessionPhase::Exploration || isInCombat()
-        || combatTurns.active() || activeSharedModal.has_value()
-        || pendingCombatStart.has_value() || combatActionResolving) return false;
+    auto ready = [&]() {
+        return worldMode == NetworkLaunchMode::Host && networkWorldActive()
+            && session.phase() == SessionPhase::Exploration && !isInCombat()
+            && !combatTurns.active() && !activeSharedModal.has_value()
+            && !pendingCombatStart.has_value() && !combatActionResolving
+            && !networkRuntimeSimulationStopped() && game_user_wants_to_quit == 0;
+    };
+    if (!ready()) return false;
+    // A preceding native rest can leave a door animation finishing in real
+    // time. Wait only for this explicitly retryable capture state, before
+    // taking the actor/build baseline that the temporary combat restores.
+    WorldSnapshot baseline;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    unsigned busyRetries = 0;
+    while (!networkWorldCaptureSnapshot({}, baseline)) {
+        const auto diagnostic = networkWorldLastSnapshotCaptureDiagnostic();
+        if (diagnostic.failure != SnapshotCaptureFailure::BusyObject
+            || std::chrono::steady_clock::now() >= deadline) {
+            std::fprintf(stderr,
+                "NATIVE_ROSTER_COMBAT_FAIL gate=baseline reason=%u section=%s entity=%u error=%u busy_retries=%u\n",
+                static_cast<unsigned>(diagnostic.failure), diagnostic.section, diagnostic.entityId.value,
+                static_cast<unsigned>(diagnostic.snapshotError), busyRetries);
+            return false;
+        }
+        ++busyRetries;
+        process_bk();
+        renderPresent();
+        if (!ready()) {
+            std::fprintf(stderr, "NATIVE_ROSTER_COMBAT_FAIL gate=baseline_context_changed busy_retries=%u\n", busyRetries);
+            return false;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (busyRetries != 0) {
+        std::fprintf(stderr, "NATIVE_ROSTER_COMBAT_QUIESCENCE_PASS busy_retries=%u busy_only=1 bounded=1\n", busyRetries);
+    }
     auto roster = playerActorRoster();
     if (!roster.has_value() || roster->size() < 3) return false;
     Object* nativeLocal = obj_dude;
@@ -13441,8 +13473,6 @@ bool networkWorldRunRosterCombatSmokeTest()
             slot.actor->rotation, slot.actor->fid, slot.actor->frame, slot.actor->flags });
         initiative.push_back(slot.actor);
     }
-    WorldSnapshot baseline;
-    if (!networkWorldCaptureSnapshot({}, baseline)) return false;
     auto baselineDigest = computeSnapshotDigest(baseline);
     if (!baselineDigest) return false;
     const auto savedTurns = combatTurns;
@@ -13754,7 +13784,7 @@ bool networkWorldVerifyRosterLootSmokeTest()
     return passed && restored;
 }
 
-bool networkWorldRunRosterSmokeTest(bool mapTravel)
+bool networkWorldRunRosterSmokeTest(bool mapTravel, bool roundTrip)
 {
     const auto ids = networkWorldPlayerIds();
     Object* nativeLocal = obj_dude;
@@ -13971,68 +14001,86 @@ bool networkWorldRunRosterSmokeTest(bool mapTravel)
         }
         previous.push_back(std::move(saved));
     }
-    const int destinationMap = map_data.field_34 == 12 ? 13 : 12;
-    if (session.transitionTo(SessionPhase::Transition) != LocalSessionError::None
-        || !loadSharedMap(destinationMap)) return fail("native_map_load");
-    Object* host = networkWorldPlayerActor(kHostPlayerId);
-    if (host == nullptr
-        || !placePlayerRosterAtDestination(kHostPlayerId, host->tile, host->elevation, host->rotation, true)
-        || !registerWorldObjects()
-        || session.transitionTo(SessionPhase::Exploration) != LocalSessionError::None) return fail("destination_roster");
-    Script* restoredScript = nullptr;
-    if (nestedBag->owner != networkWorldPlayerActor(ids.back()) || scriptedChild->owner != nestedBag
-        || scr_ptr(scriptedChild->sid, &restoredScript) != 0 || restoredScript == nullptr
-        || restoredScript->owner != scriptedChild || restoredScript->scr_oid != scriptedChild->id
-        || restoredScript->scr_num_local_vars != 2 || restoredScript->scr_local_var_offset < 0
-        || restoredScript->scr_local_var_offset > num_map_local_vars - 2
-        || map_local_vars[restoredScript->scr_local_var_offset] != 867
-        || map_local_vars[restoredScript->scr_local_var_offset + 1] != 5309
-        || queue_find(scriptedChild, EVENT_TYPE_SCRIPT)
-        || !networkWorldValidateNativeSaveIdentities()) return fail("nested_script_preservation");
-    if (realItemScript) {
-        if (restoredScript->program == nullptr) return fail("real_item_script_program");
-    } else {
-        // Programless metadata tests native relocation. The opt-in stock
-        // program remains attached to test its later disk save and restore.
+    const int originMap = map_data.field_34;
+    const int destinationMap = originMap == 12 ? 13 : 12;
+    // Both native loads run on the authority before its final checkpoint is
+    // published. This probes the saved-map revisit and its full human forest.
+    auto travelLeg = [&](int destinationMap) -> bool {
+        if (session.transitionTo(SessionPhase::Transition) != LocalSessionError::None
+            || !loadSharedMap(destinationMap)) return fail("native_map_load");
+        Object* host = networkWorldPlayerActor(kHostPlayerId);
+        if (host == nullptr
+            || !placePlayerRosterAtDestination(kHostPlayerId, host->tile, host->elevation, host->rotation, true)
+            || !registerWorldObjects()
+            || session.transitionTo(SessionPhase::Exploration) != LocalSessionError::None) return fail("destination_roster");
+        Script* restoredScript = nullptr;
+        if (nestedBag->owner != networkWorldPlayerActor(ids.back()) || scriptedChild->owner != nestedBag
+            || scr_ptr(scriptedChild->sid, &restoredScript) != 0 || restoredScript == nullptr
+            || restoredScript->owner != scriptedChild || restoredScript->scr_oid != scriptedChild->id
+            || restoredScript->scr_num_local_vars != 2 || restoredScript->scr_local_var_offset < 0
+            || restoredScript->scr_local_var_offset > num_map_local_vars - 2
+            || map_local_vars[restoredScript->scr_local_var_offset] != 867
+            || map_local_vars[restoredScript->scr_local_var_offset + 1] != 5309
+            || queue_find(scriptedChild, EVENT_TYPE_SCRIPT)
+            || !networkWorldValidateNativeSaveIdentities()) return fail("nested_script_preservation");
+        if (realItemScript && restoredScript->program == nullptr) return fail("real_item_script_program");
+        for (const RiderState& saved : previous) {
+            Object* actor = networkWorldPlayerActor(saved.playerId);
+            if (actor == nullptr || session.playerActorId(saved.playerId) != saved.actorId) return fail("actor_identity_preservation");
+            Script* actorScript = nullptr;
+            if (actor->sid != -1
+                && (scr_ptr(actor->sid, &actorScript) != 0 || actorScript == nullptr
+                    || actorScript->owner != actor || actorScript->scr_oid != actor->id)) {
+                return fail("travel_actor_script_binding");
+            }
+            if (saved.playerId == worldLocalPlayerId) continue;
+            if (session.players().find(saved.playerId)->build != saved.build
+                || critter_get_hits(actor) != saved.hitPoints
+                || actor->data.critter.poison != saved.poison || actor->data.critter.radiation != saved.radiation
+                || item_caps_total(actor) != saved.caps) return fail("actor_state_preservation");
+            std::vector<int> inventoryPids;
+            auto inventory = [&](auto&& self, Object* owner) -> void {
+                for (int index = 0; index < owner->data.inventory.length; ++index) {
+                    const auto& item = owner->data.inventory.items[index];
+                    inventoryPids.push_back(item.item->pid);
+                    inventoryPids.push_back(item.quantity);
+                    self(self, item.item);
+                }
+            };
+            inventory(inventory, actor);
+            if (inventoryPids != saved.inventoryPids) return fail("inventory_preservation");
+        }
+        WorldSnapshot after;
+        if (obj_dude != nativeLocal || localPlayerActor() != nativeLocal
+            || !networkWorldCaptureSnapshot({}, after) || after.actors.size() != ids.size()
+            || map_data.field_34 != destinationMap) return fail("post_travel_snapshot");
+        for (const RiderState& saved : previous) {
+            if (saved.playerId == worldLocalPlayerId) continue;
+            bool timerPresent = false;
+            for (const auto& timer : after.timedEvents) {
+                if (timer.ownerId == saved.actorId && timer.eventType == EVENT_TYPE_POISON
+                    && timer.time == saved.poisonTimer) timerPresent = true;
+            }
+            if (!timerPresent || saved.poisonTimer == 0) return fail("persistent_timer_preservation");
+        }
+        std::fprintf(stderr,
+            "NATIVE_ROSTER_WORLD_PASS stage=map-travel players=%zu local=%u map=%d actors=%zu native_load=1 actor_ids_preserved=1 inventory_preserved=1 remote_timers_preserved=1 obj_dude_identity=1 native_ids_unique=1 native_actor_scripts_bound=1 nested_script_owner_preserved=1 nested_script_locals_preserved=1 nested_timer_exit_applied=1 synthetic_script_metadata=%d real_item_script_program=%d\n",
+            ids.size(), worldLocalPlayerId.value, destinationMap, after.actors.size(), realItemScript ? 0 : 1, realItemScript ? 1 : 0);
+        return true;
+    };
+    if (!travelLeg(destinationMap) || (roundTrip && !travelLeg(originMap))) return false;
+    if (!realItemScript) {
+        // Keep metadata attached through both relocation checks. The opt-in
+        // stock program stays attached for later disk save/load verification.
         if (scr_remove(scriptedChild->sid) != 0) return fail("nested_script_cleanup");
         scriptedChild->sid = -1;
     }
-    for (const RiderState& saved : previous) {
-        Object* actor = networkWorldPlayerActor(saved.playerId);
-        if (actor == nullptr || session.playerActorId(saved.playerId) != saved.actorId) return fail("actor_identity_preservation");
-        if (saved.playerId == worldLocalPlayerId) continue;
-        if (session.players().find(saved.playerId)->build != saved.build
-            || critter_get_hits(actor) != saved.hitPoints
-            || actor->data.critter.poison != saved.poison || actor->data.critter.radiation != saved.radiation
-            || item_caps_total(actor) != saved.caps) return fail("actor_state_preservation");
-        std::vector<int> inventoryPids;
-        auto inventory = [&](auto&& self, Object* owner) -> void {
-            for (int index = 0; index < owner->data.inventory.length; ++index) {
-                const auto& item = owner->data.inventory.items[index];
-                inventoryPids.push_back(item.item->pid);
-                inventoryPids.push_back(item.quantity);
-                self(self, item.item);
-            }
-        };
-        inventory(inventory, actor);
-        if (inventoryPids != saved.inventoryPids) return fail("inventory_preservation");
+    if (roundTrip) {
+        std::fprintf(stderr,
+            "NATIVE_ROSTER_WORLD_PASS stage=map-roundtrip players=%zu local=%u origin=%d destination=%d map=%d legs=2 native_load=1 actor_ids_preserved=1 inventory_preserved=1 remote_timers_preserved=1 obj_dude_identity=1 native_ids_unique=1 native_actor_scripts_bound=1 nested_script_owner_preserved=1 nested_script_locals_preserved=1 nested_timer_exit_applied=1 synthetic_script_metadata=%d real_item_script_program=%d\n",
+            ids.size(), worldLocalPlayerId.value, originMap, destinationMap, map_data.field_34,
+            realItemScript ? 0 : 1, realItemScript ? 1 : 0);
     }
-    WorldSnapshot after;
-    if (obj_dude != nativeLocal || localPlayerActor() != nativeLocal
-        || !networkWorldCaptureSnapshot({}, after) || after.actors.size() != ids.size()
-        || map_data.field_34 != destinationMap) return fail("post_travel_snapshot");
-    for (const RiderState& saved : previous) {
-        if (saved.playerId == worldLocalPlayerId) continue;
-        bool timerPresent = false;
-        for (const auto& timer : after.timedEvents) {
-            if (timer.ownerId == saved.actorId && timer.eventType == EVENT_TYPE_POISON
-                && timer.time == saved.poisonTimer) timerPresent = true;
-        }
-        if (!timerPresent || saved.poisonTimer == 0) return fail("persistent_timer_preservation");
-    }
-    std::fprintf(stderr,
-        "NATIVE_ROSTER_WORLD_PASS stage=map-travel players=%zu local=%u map=%d actors=%zu native_load=1 actor_ids_preserved=1 inventory_preserved=1 remote_timers_preserved=1 obj_dude_identity=1 native_ids_unique=1 nested_script_owner_preserved=1 nested_script_locals_preserved=1 nested_timer_exit_applied=1 synthetic_script_metadata=%d real_item_script_program=%d\n",
-        ids.size(), worldLocalPlayerId.value, destinationMap, after.actors.size(), realItemScript ? 0 : 1, realItemScript ? 1 : 0);
     return true;
 }
 

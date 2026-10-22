@@ -220,7 +220,7 @@ MultiplayerSaveError networkWorldCaptureMultiplayerSave(
     MultiplayerSaveSidecar& sidecar);
 bool networkWorldRunRosterCombatSmokeTest();
 bool networkWorldVerifyRosterLootSmokeTest();
-bool networkWorldRunRosterSmokeTest(bool mapTravel = false);
+bool networkWorldRunRosterSmokeTest(bool mapTravel = false, bool roundTrip = false);
 bool networkWorldValidateNativeSaveIdentities();
 std::vector<PlayerId> networkWorldPlayerIds();
 PlayerId networkWorldLocalPlayerId();

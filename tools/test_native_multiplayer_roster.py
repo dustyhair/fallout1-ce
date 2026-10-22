@@ -17,7 +17,9 @@ def data_path(data_root, name):
     return exact if exact.exists() else data_root / name.upper()
 
 
-def run_fixture(binary, data_root, players, port, travel, root, reconnect=False, combat=False, rest=False, story=False, trade=False, rewards=False, encounter=False, companions=False, dialogue=0, loot=False):
+def run_fixture(binary, data_root, players, port, travel, root, reconnect=False, combat=False, rest=False, story=False, trade=False, rewards=False, encounter=False, companions=False, dialogue=0, loot=False, roundtrip=False):
+    travel = travel or roundtrip
+    real_item_script = os.environ.get('FALLOUT_NATIVE_ROSTER_REAL_ITEM_SCRIPT') == '1'
     processes = []
     env = dict(os.environ, TMPDIR='/var/tmp', SDL_AUDIODRIVER='dummy',
                SDL_RENDER_DRIVER='software')
@@ -60,6 +62,8 @@ def run_fixture(binary, data_root, players, port, travel, root, reconnect=False,
                        '--multiplayer-smoke-native-roster']
             if travel:
                 command.append('--multiplayer-smoke-roster-travel')
+            if roundtrip:
+                command.append('--multiplayer-smoke-roster-roundtrip')
             if reconnect:
                 command.append('--multiplayer-smoke-roster-reconnect')
             if combat:
@@ -345,21 +349,39 @@ def run_fixture(binary, data_root, players, port, travel, root, reconnect=False,
                         raise RuntimeError(f'reconnected player lacks {invariant} proof')
             if player_id == 1 and travel:
                 arrivals = re.findall(r'NATIVE_ROSTER_WORLD_PASS stage=map-travel[^\n]*', text)
-                if not arrivals:
+                if len(arrivals) != (2 if roundtrip else 1):
                     raise RuntimeError('host omitted native roster travel proof')
-                arrival = dict(re.findall(r'(\w+)=(\d+)', arrivals[-1]))
-                for invariant in ('native_load', 'actor_ids_preserved', 'inventory_preserved',
-                                  'remote_timers_preserved', 'obj_dude_identity', 'native_ids_unique',
-                                  'nested_script_owner_preserved', 'nested_script_locals_preserved',
-                                  'nested_timer_exit_applied', 'synthetic_script_metadata'):
-                    if arrival.get(invariant) != '1':
-                        raise RuntimeError(f'host travel lacks {invariant} proof')
+                invariants = ('native_load', 'actor_ids_preserved', 'inventory_preserved',
+                              'remote_timers_preserved', 'obj_dude_identity', 'native_ids_unique',
+                              'nested_script_owner_preserved', 'nested_script_locals_preserved',
+                              'nested_timer_exit_applied',
+                              'real_item_script_program' if real_item_script else 'synthetic_script_metadata')
+                for proof in arrivals:
+                    arrival = dict(re.findall(r'(\w+)=(\d+)', proof))
+                    for invariant in invariants:
+                        if arrival.get(invariant) != '1':
+                            raise RuntimeError(f'host travel lacks {invariant} proof')
+                if roundtrip:
+                    returns = re.findall(r'NATIVE_ROSTER_WORLD_PASS stage=map-roundtrip[^\n]*', text)
+                    if len(returns) != 1:
+                        raise RuntimeError('host omitted saved-map return proof')
+                    returned = dict(re.findall(r'(\w+)=(\d+)', returns[0]))
+                    origin = native.get('map')
+                    destination = '13' if origin == '12' else '12'
+                    if origin is None:
+                        raise RuntimeError('host omitted its initial native map')
+                    expected = dict.fromkeys(invariants + ('native_actor_scripts_bound',), '1')
+                    expected.update(players=str(players), local='1', origin=origin, destination=destination, map=origin, legs='2')
+                    if any(returned.get(key) != value for key, value in expected.items()):
+                        raise RuntimeError(f'host saved-map return changed carried state: {returned}')
+                    if [dict(re.findall(r'(\w+)=(\d+)', proof)).get('map') for proof in arrivals] != [destination, origin]:
+                        raise RuntimeError('host did not visit both native roundtrip maps in order')
         if len(set(digests)) != 1 or seen_players != set(range(1, players + 1)):
             raise RuntimeError(f'native roster identities or digests did not converge: {seen_players}, {digests}')
         if dialogue and len(set(dialogue_rounds)) != 1:
             raise RuntimeError(f'native dialogue round counts did not converge: {dialogue_rounds}')
         print(f'NATIVE_MULTIPLAYER_ROSTER_PASS players={players} tls_processes={len(processes)} '
-              f'travel={int(travel)} reconnect={int(reconnect)} combat={int(combat)} rest={int(rest)} story={int(story)} trade={int(trade)} rewards={int(rewards)} encounter={int(encounter)} companions={int(companions)} dialogue={dialogue} loot={int(loot)} digest={digests[0]} guest_rules=0 root={root}', flush=True)
+              f'travel={int(travel)} roundtrip={int(roundtrip)} reconnect={int(reconnect)} combat={int(combat)} rest={int(rest)} story={int(story)} trade={int(trade)} rewards={int(rewards)} encounter={int(encounter)} companions={int(companions)} dialogue={dialogue} loot={int(loot)} digest={digests[0]} guest_rules=0 root={root}', flush=True)
     finally:
         for _, _, process in processes:
             if process.poll() is None:
@@ -381,6 +403,7 @@ def main():
     parser.add_argument('--players', type=int, choices=(3, 4), default=4)
     parser.add_argument('--port', type=int, default=64600)
     parser.add_argument('--travel', action='store_true')
+    parser.add_argument('--roundtrip', action='store_true', help='Revisit the initial native map after one outbound journey, checking carried state on both legs; implies --travel.')
     parser.add_argument('--reconnect', action='store_true')
     parser.add_argument('--combat', action='store_true')
     parser.add_argument('--rest', action='store_true')
@@ -404,7 +427,7 @@ def main():
     print(root, flush=True)
     pinned = root / 'fallout-ce-fixture'
     shutil.copy2(args.binary.resolve(), pinned)
-    run_fixture(pinned, args.data_root.resolve(), args.players, args.port, args.travel, root, args.reconnect, args.combat, args.rest, args.story, args.trade, args.rewards, args.encounter, args.companions, args.dialogue, args.loot)
+    run_fixture(pinned, args.data_root.resolve(), args.players, args.port, args.travel, root, args.reconnect, args.combat, args.rest, args.story, args.trade, args.rewards, args.encounter, args.companions, args.dialogue, args.loot, args.roundtrip)
     if not args.keep_profiles:
         shutil.rmtree(root)
         print(f'NATIVE_ROSTER_PROFILES_REMOVED root={root}', flush=True)

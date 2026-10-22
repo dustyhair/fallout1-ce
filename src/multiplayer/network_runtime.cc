@@ -93,6 +93,7 @@ bool rosterPregameStarted = false;
 bool rosterGameplayStarted = false;
 bool smokeNativeRoster = false;
 bool smokeNativeRosterTravel = false;
+bool smokeNativeRosterRoundTrip = false;
 bool smokeRosterSave = false;
 bool smokeRosterReconnect = false;
 bool smokeRosterCombat = false;
@@ -269,6 +270,7 @@ bool smokeWorldMapTakeover = false;
 bool smokeWorldMapTown = false;
 bool smokeWorldMapEncounter = false;
 bool smokeWorldMapQueue = false;
+bool smokeWorldMapPeerCompleted = false;
 int smokeRestMinutes = 10;
 bool smokeRestInterrupt = false;
 bool smokeWorldMapState = false;
@@ -901,6 +903,15 @@ void presentGameChatMessage(const LobbyChatMessage& message, const char* directi
 void presentPendingGameChatMessages()
 {
     while (std::optional<LobbyChatMessage> message = lobby.takeChatMessage()) {
+        if (smokeTestEnabled && smokeScenario == SmokeScenario::WorldMapTravel) {
+            if (launchOptions.mode == NetworkLaunchMode::Host && message->playerId == kGuestPlayerId
+                && (message->text == "World-map smoke native arrival complete"
+                    || message->text == "World-map smoke host completion received"))
+                smokeWorldMapPeerCompleted = true;
+            if (launchOptions.mode == NetworkLaunchMode::Join && message->playerId == kHostPlayerId
+                && message->text == "World-map smoke host completion confirmed")
+                smokeWorldMapPeerCompleted = true;
+        }
         if (smokeRosterTrade) {
             if (message->playerId == PlayerId { 2 } && message->text == "Trade observers are ready")
                 rosterTradeSmoke.observersReady = true;
@@ -3138,7 +3149,7 @@ bool networkRuntimeConfigure(int argc, char** argv)
     }
     launchOptions = result.options;
     smokeTestEnabled = false;
-    smokeNativeRoster = smokeNativeRosterTravel = false;
+    smokeNativeRoster = smokeNativeRosterTravel = smokeNativeRosterRoundTrip = false;
     smokeRosterSave = smokeRosterReconnect = smokeRosterCombat = smokeRosterRest = smokeRosterTrade = false;
     smokeRosterRewards = smokeRosterEncounter = smokeRosterCompanions = smokeRosterLoot = false;
     smokeRosterDialogueProposer = 0;
@@ -3192,6 +3203,8 @@ bool networkRuntimeConfigure(int argc, char** argv)
             smokeNativeRoster = true;
         } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-travel") == 0) {
             smokeNativeRosterTravel = true;
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-roundtrip") == 0) {
+            smokeNativeRosterTravel = smokeNativeRosterRoundTrip = true;
         } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-save") == 0) {
             smokeRosterSave = true;
         } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-reconnect") == 0) {
@@ -3563,6 +3576,7 @@ const char* networkRuntimeSmokeTestMap()
 
 static bool runLiveWorldMapTravelSmoke(const SessionId sessionId)
 {
+    smokeWorldMapPeerCompleted = false;
     const int kStartX = smokeWorldMapQueue ? 1200 : smokeWorldMapTown ? 1072 : 1325;
     const int kStartY = smokeWorldMapQueue ? 1200 : smokeWorldMapTown ? 75 : 325;
     const int kFirstTargetX = kStartX + 3;
@@ -3744,6 +3758,7 @@ static bool runLiveWorldMapTravelSmoke(const SessionId sessionId)
                 arrivedAt = std::chrono::steady_clock::now();
             }
             if (reconnectObserved
+                && (launchOptions.mode != NetworkLaunchMode::Host || smokeWorldMapPeerCompleted)
                 && (launchOptions.mode == NetworkLaunchMode::Host
                     || lobby.state() == NetworkLobbyState::Ready)
                 && std::chrono::steady_clock::now() - arrivedAt >= std::chrono::milliseconds(
@@ -3804,6 +3819,33 @@ static bool runLiveWorldMapTravelSmoke(const SessionId sessionId)
         setStatus("MULTIPLAYER WORLD-MAP SMOKE FAILED: LIVE TRAVEL");
         return false;
     }
+    // Native arrival and the guest's existing stability/authority checks must
+    // succeed before either side announces completion. Keep polling until the
+    // guest explicitly receives the host proof, instead of racing shutdown.
+    std::fprintf(stderr, "WORLD_MAP_NATIVE_ARRIVAL_PROOF role=%s event=%llu map=%d digest=%llu\n",
+        launchOptions.mode == NetworkLaunchMode::Host ? "host" : "guest",
+        static_cast<unsigned long long>(snapshot.lastIncludedEvent.value), map_data.field_34,
+        static_cast<unsigned long long>(digest.digest.overall));
+    std::fflush(stderr);
+    smokeWorldMapPeerCompleted = false;
+    const bool host = launchOptions.mode == NetworkLaunchMode::Host;
+    if (!lobby.sendChatMessage(host ? "World-map smoke host completion confirmed"
+                                   : "World-map smoke native arrival complete")) {
+        setStatus("MULTIPLAYER WORLD-MAP SMOKE FAILED: COMPLETION SEND");
+        return false;
+    }
+    const auto completionDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!smokeWorldMapPeerCompleted && std::chrono::steady_clock::now() < completionDeadline) {
+        networkRuntimeBackgroundProcess();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    if (!smokeWorldMapPeerCompleted
+        || (!host && !lobby.sendChatMessage("World-map smoke host completion received"))) {
+        setStatus("MULTIPLAYER WORLD-MAP SMOKE FAILED: COMPLETION ACKNOWLEDGEMENT");
+        return false;
+    }
+    std::fprintf(stderr, "WORLD_MAP_COMPLETION_HANDSHAKE_PASS role=%s native_proof=1 host_marker_received=1\n",
+        host ? "host" : "guest");
     std::fprintf(stdout,
         "MULTIPLAYER_SMOKE_TEST_PASS role=%s session=%llu command=%s map=%d world=%d,%d digest=%llu scripts=%u attacks=%u rng=%u\n",
         launchOptions.mode == NetworkLaunchMode::Host ? "host" : "guest",
@@ -3828,11 +3870,6 @@ static bool runLiveWorldMapTravelSmoke(const SessionId sessionId)
         static_cast<unsigned long long>(digest.digest.timedEvents),
         static_cast<unsigned long long>(digest.digest.worldMap));
     std::fflush(stdout);
-    // Keep the host connected while the guest drains its final checkpoint;
-    // shutdown itself must not become part of either measured boundary.
-    if (launchOptions.mode == NetworkLaunchMode::Host) {
-        std::this_thread::sleep_for(std::chrono::seconds(3));
-    }
     return true;
 }
 
@@ -7104,7 +7141,7 @@ static bool runNativeRosterSmoke()
                 }
                 if (smokeRosterCombat && !networkWorldRunRosterCombatSmokeTest()) break;
                 if (smokeNativeRosterTravel && !travelled) {
-                    if (!networkWorldRunRosterSmokeTest(true)) break;
+                    if (!networkWorldRunRosterSmokeTest(true, smokeNativeRosterRoundTrip)) break;
                     travelled = true;
                 }
                 if (smokeRosterSave) {

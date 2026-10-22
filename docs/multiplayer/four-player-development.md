@@ -151,6 +151,13 @@ inventories and exact timer deadlines from map 35 to map 12. Reconnect drops
 player 4 with a pending command and checks the original token, host pin and actor
 identity on recovery.
 
+The opt-in `--roundtrip` fixture revisits the saved origin map on the authority,
+checking the same human forest, carried script/local variables and timer
+deadlines on both legs. Three- and four-player map 35→12→35 controls pass.
+Four-player real-STIMPACK, reconnect, rest and combat also pass together, using
+map 26→12→26 because that rest fixture starts on map 26. Replicas consume the
+final checkpoint; this does not prove each replica loads the intermediate map.
+
 Three- and four-player rest fixtures send actual approvals through every
 authenticated player stream. Every partial approval leaves the clock unchanged;
 unanimous approval runs the host's native ten-minute queue/rest advancement.
@@ -176,6 +183,11 @@ with distinct Agility/Quick Pockets contexts, idempotent inventory opening,
 native facing, foreign-turn rejection and end-turn progression through all four
 players. It restores the full native state afterwards. This is a bounded executor
 fixture, not acceptance of a complete interactive encounter.
+
+Before taking its restoration baseline, the combat fixture now waits up to five
+seconds for a checkpoint blocked by `BusyObject`, allowing native animations to
+finish. Other capture errors still fail immediately. The focused combined
+roundtrip run passes; it needed no retry, so this run did not force the busy path.
 
 The opt-in native encounter fixture enters the real combat loop with an installed
 NPC and all four humans. Distinct Agility values produce AP 7/8/8/9 and remaining
@@ -223,6 +235,10 @@ python3 tools/test_native_multiplayer_roster.py \
 python3 tools/test_native_multiplayer_roster_save.py \
   build-four-player/fallout-ce /path/to/isolated-fallout-data \
   --players 4 --travel --real-item-script
+FALLOUT_NATIVE_ROSTER_REAL_ITEM_SCRIPT=1 \
+  python3 tools/test_native_multiplayer_roster.py \
+  build-four-player/fallout-ce /path/to/isolated-fallout-data \
+  --players 4 --roundtrip --reconnect --rest --combat
 PYTHONPATH=tools python3 -m unittest discover -s tools/tests
 ctest --test-dir build-four-player --output-on-failure
 ```
@@ -242,6 +258,21 @@ timer fixes. Further fixture-only changes receive targeted reruns. Reproduce the
 `FALLOUT_CAMPAIGN_FULL=1 bash tools/run_multiplayer_compatibility_campaign.sh`
 and its binary, isolated data and output-directory arguments. This is fixture
 coverage, not a full ordinary campaign run.
+
+An isolated Linux/GCC 13.3.0 campaign passed 40 pairs before exposing a
+world-map town smoke shutdown race, reproduced twice with fresh profiles.
+The guest reached the correct native town, but the host closed before its
+completion checks finished. World-map smoke now validates native arrival on
+both peers and exchanges three role-authenticated completion messages while
+polling, replacing the host's timed shutdown. Regular gameplay is unchanged.
+The corrected remote candidate passed a fresh town case with matching digests
+and zero guest scripts, attacks or RNG, then passed 27 of 50 pairs plus the core
+gate before the user's wrap-up request stopped the run. The remaining 23 cases
+were not run on that corrected remote candidate.
+
+The final October 22 build passes all 17 CTest checks and all 23 Python tool
+checks. Targeted host-led town, guest-led town and queued world-map travel
+checks also pass with matching native digests.
 
 The cross-host wrapper runs three local processes and player four on a second
 Linux machine, using native TLS through a private SSH reverse tunnel. Both
