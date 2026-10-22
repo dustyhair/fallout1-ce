@@ -6,8 +6,25 @@ import json
 import os
 import pathlib
 import shlex
+import signal
 import subprocess
 import tempfile
+
+
+def run_bounded(arguments, *, cwd=None, timeout):
+    """Stop the complete compiler or probe process group on timeout."""
+    with subprocess.Popen(arguments, cwd=cwd, start_new_session=True) as process:
+        try:
+            result = process.wait(timeout=timeout)
+        except BaseException:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
+        if result != 0:
+            raise subprocess.CalledProcessError(result, arguments)
 
 
 def unwrap_command(arguments):
@@ -115,11 +132,11 @@ def main():
         binary = root / 'probe'
         compile_arguments[compile_arguments.index('-c') + 1] = str(source / 'tests/native_map_exit_preflight_test.cc')
         compile_arguments[compile_arguments.index('-o') + 1] = str(obj)
-        subprocess.run(compile_arguments, cwd=compile_directory, check=True, timeout=120)
+        run_bounded(compile_arguments, cwd=compile_directory, timeout=240)
         link_arguments[link_arguments.index('-o') + 1] = str(binary)
         link_arguments.insert(link_arguments.index('-o'), str(obj))
-        subprocess.run(link_arguments, cwd=build, check=True, timeout=60)
-        subprocess.run([str(binary)], check=True, timeout=15)
+        run_bounded(link_arguments, cwd=build, timeout=60)
+        run_bounded([str(binary)], timeout=15)
     print('NATIVE_MAP_EXIT_PREFLIGHT_PASS controls=3 native_callbacks=1 temporary_build_removed=1', flush=True)
 
 

@@ -4,11 +4,10 @@
 import argparse
 import os
 import pathlib
-import subprocess
 import tempfile
 
 from test_native_map_exit_preflight import (
-    compile_command, link_command, without_dependency_outputs,
+    compile_command, link_command, run_bounded, without_dependency_outputs,
 )
 
 
@@ -45,14 +44,14 @@ def main():
             obj = root / (name + '.o')
             arguments[arguments.index('-c') + 1] = str(source / replacement)
             arguments[arguments.index('-o') + 1] = str(obj)
-            subprocess.run(arguments, cwd=cwd, check=True, timeout=120)
+            run_bounded(arguments, cwd=cwd, timeout=240)
             objects.append(str(obj))
         binary = root / 'probe'
         link_arguments[link_arguments.index('-o') + 1] = str(binary)
         position = link_arguments.index('-o')
         link_arguments[position:position] = objects
-        subprocess.run(link_arguments, cwd=build, check=True, timeout=60)
-        subprocess.run([str(binary)], check=True, timeout=15)
+        run_bounded(link_arguments, cwd=build, timeout=60)
+        run_bounded([str(binary)], timeout=15)
     print('NATIVE_SHARED_REST_TIMERS_PASS controls=10 native_callbacks=1 temporary_build_removed=1', flush=True)
 
 

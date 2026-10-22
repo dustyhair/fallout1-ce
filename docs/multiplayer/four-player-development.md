@@ -105,9 +105,9 @@ streams, command attribution and replay, per-peer failure/recovery, spoofed and
 unpublished acknowledgements, bounded story completion, exact save roster
 validation and detached-object failure cleanup. The detached parser and TLS
 bootstrap/gameplay suites also pass AddressSanitizer and UndefinedBehaviorSanitizer
-checks. The October 22 continuation also passes four targeted ASan/UBSan gates
-covering detached object writes, midnight dispatch, native party leadership and
-roster gameplay transport. All 23 Python tool tests pass. Invalid or duplicate player counts and
+checks. The October 22 continuation passes all 16 gates with ASan/UBSan,
+including the native map-exit, world-map disconnect and shared-rest probes.
+All 23 Python tool tests pass. Invalid or duplicate player counts and
 multiplayer flags in the disabled build fail explicitly.
 
 The TLS roster suite also overlaps recovery for players two and three, then
@@ -122,6 +122,8 @@ without reaching map I/O. A valid-inventory control still executes the native
 wake callback and reaches one stubbed map read; real map travel is covered by
 the separate multi-process fixture. The probe cleans its temporary compiler
 outputs and supports Makefile and Ninja builds.
+Compiler budgets accommodate instrumented builds, and timed-out commands
+terminate their complete process group before temporary files are removed.
 
 The world-map disconnect probe runs actual runtime ingress and the native world
 executor with four loopback peers. It checks controller-three and controller-four
