@@ -1,5 +1,6 @@
 // Exercise the native detached reader with deterministic DB/prototype/art
 // adapters. Engine object.cc remains the implementation under test.
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +20,7 @@ namespace {
 int failures = 0;
 int scriptLookups = 0;
 int allocationAllowance = -1;
+int writeAllowance = -1;
 std::unordered_set<void*> liveAllocations;
 
 void expect(bool condition, const char* message)
@@ -92,6 +94,31 @@ int db_freadInt(DB_FILE* stream, int* result)
     unsigned int value = 0;
     for (int index = 0; index < 4; index++) value = (value << 8) | stream->bytes[stream->position++];
     *result = static_cast<int>(value);
+    return 0;
+}
+
+int db_fwriteInt(DB_FILE* stream, int value)
+{
+    if (writeAllowance == 0) return -1;
+    if (writeAllowance > 0) --writeAllowance;
+    appendInt(stream->bytes, value);
+    return 0;
+}
+
+int proto_write_protoUpdateData(Object* object, DB_FILE* stream)
+{
+    const Inventory& inventory = object->data.inventory;
+    if (db_fwriteInt(stream, inventory.length) != 0
+        || db_fwriteInt(stream, inventory.capacity) != 0
+        || db_fwriteInt(stream, 0) != 0) return -1;
+    const bool critter = PID_TYPE(object->pid) == OBJ_TYPE_CRITTER;
+    const int words = critter ? 11 : 1;
+    for (int index = 0; index < words; ++index) {
+        int value = 0;
+        if (critter && index == 7) value = object->data.critter.combat.whoHitMeCid;
+        if (critter && index == 8) value = object->data.critter.hp;
+        if (db_fwriteInt(stream, value) != 0) return -1;
+    }
     return 0;
 }
 
@@ -212,6 +239,7 @@ void testMalformedNativeCounts()
         { 18, -1 }, { 18, std::numeric_limits<int>::max() }, { 19, 1 },
         { 1, 40000 }, { 6, -1 }, { 7, 6 }, { 8, -1 }, { 8, 0x1000FFF }, { 8, 0xF000001 }, { 10, 3 }, { 11, 100 },
         { 16, -2 }, { 16, 0x05000001 }, { 49, -2 }, { 49, 0x05000001 },
+        { 13, -1 }, { 13, 9 }, { 14, -1 }, { 46, -1 }, { 46, 9 }, { 47, -1 },
         { 9, fallout::OBJECT_NO_SAVE }, { 32, 0 },
     };
     for (const auto& field : invalidFields) {
@@ -234,6 +262,84 @@ void testMalformedNativeCounts()
     expect(liveAllocations.empty(), "deep tree rejection frees allocations");
 }
 
+void testNativeWriteConservation()
+{
+    using namespace fallout;
+    Object attacker {};
+    attacker.cid = 321;
+    Object child {};
+    child.id = 501;
+    child.pid = 100;
+    child.sid = -1;
+    Object actor {};
+    actor.id = 500;
+    actor.pid = 0x1000000;
+    actor.sid = -1;
+    actor.data.critter.hp = 35;
+    InventoryItem item { &child, 3 };
+    actor.data.inventory = { 1, 1, &item };
+    child.owner = &actor;
+
+    for (Object* attackerPointer : { static_cast<Object*>(nullptr), &attacker }) {
+        actor.data.critter.combat.whoHitMe = attackerPointer;
+        std::array<unsigned char, sizeof(Object)> expectedActor;
+        std::array<unsigned char, sizeof(Object)> expectedChild;
+        std::memcpy(expectedActor.data(), &actor, sizeof(actor));
+        std::memcpy(expectedChild.data(), &child, sizeof(child));
+        DB_FILE success;
+        expect(obj_save_obj(&success, &actor) == 0, "native critter tree writes");
+        expect(std::memcmp(expectedActor.data(), &actor, sizeof(actor)) == 0
+            && std::memcmp(expectedChild.data(), &child, sizeof(child)) == 0,
+            "successful write preserves live native objects");
+        // 18 header words, three inventory words, then field_0 and seven
+        // combat words. The last combat word is the serialized attacker CID.
+        const std::size_t cidOffset = 28 * sizeof(int);
+        DB_FILE cidStream { success.bytes, cidOffset };
+        int cid = 0;
+        expect(db_freadInt(&cidStream, &cid) == 0
+            && cid == (attackerPointer != nullptr ? attacker.cid : -1),
+            "disk record stores attacker CID without retaining pointer bytes");
+        const std::size_t words = success.bytes.size() / sizeof(int);
+        for (std::size_t allowance = 0; allowance < words; ++allowance) {
+            // Keep faults independent when this regression runs against the
+            // old writer, whose first failure corrupts the live union.
+            std::memcpy(&actor, expectedActor.data(), sizeof(actor));
+            writeAllowance = static_cast<int>(allowance);
+            DB_FILE partial;
+            expect(obj_save_obj(&partial, &actor) != 0, "every failed native record word rejects");
+            expect(std::memcmp(expectedActor.data(), &actor, sizeof(actor)) == 0
+                && std::memcmp(expectedChild.data(), &child, sizeof(child)) == 0
+                && actor.data.inventory.items[0].quantity == 3
+                && child.owner == &actor,
+                "failed native write preserves attacker pointer and inventory");
+            expect(partial.bytes.size() == allowance * sizeof(int)
+                && std::equal(partial.bytes.begin(), partial.bytes.end(), success.bytes.begin()),
+                "failed native write retains compatible completed record bytes");
+        }
+        writeAllowance = -1;
+        std::memcpy(&actor, expectedActor.data(), sizeof(actor));
+    }
+}
+
+void testDormantNativeLighting()
+{
+    auto bytes = record(300, 0x1000000, -1, 0);
+    replaceInt(bytes, 13, 8);
+    // obj_set_light accepts this value. Hidden/unconnected objects can retain
+    // it until the live renderer clamps an active light to LIGHT_LEVEL_MAX.
+    replaceInt(bytes, 14, 70000);
+    fallout::DB_FILE stream { bytes };
+    fallout::Object* object = nullptr;
+    expect(fallout::obj_load_obj_detached(&stream, &object) == 0 && object != nullptr,
+        "native dormant light above active rendering maximum remains compatible");
+    if (object != nullptr) {
+        expect(object->lightDistance == 8 && object->lightIntensity == 70000,
+            "detached preflight preserves native dormant lighting fields");
+        fallout::obj_free_detached_tree(object);
+    }
+    expect(liveAllocations.empty(), "dormant native light tree frees cleanly");
+}
+
 } // namespace
 
 int main()
@@ -241,6 +347,8 @@ int main()
     testNativeTree();
     testPartialReadsAndAllocationFailures();
     testMalformedNativeCounts();
+    testDormantNativeLighting();
+    testNativeWriteConservation();
     if (failures != 0) return 1;
     std::cout << "Detached native object tests passed\n";
     return 0;

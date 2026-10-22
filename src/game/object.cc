@@ -725,13 +725,11 @@ int obj_save(DB_FILE* stream)
                     }
                 }
 
-                if (obj_write_obj(object, stream) == -1) {
-                    return -1;
-                }
-
-                if (PID_TYPE(object->pid) == OBJ_TYPE_CRITTER) {
-                    combatData->whoHitMe = whoHitMe;
-                }
+                int writeResult = obj_write_obj(object, stream);
+                if (combatData != nullptr) combatData->whoHitMe = whoHitMe;
+                // The native record stores a CID in the same union used by
+                // the live attacker pointer. Restore it even after I/O fails.
+                if (writeResult == -1) return -1;
 
                 Inventory* inventory = &(object->data.inventory);
                 for (int index = 0; index < inventory->length; index++) {
@@ -3271,13 +3269,9 @@ int obj_save_obj(DB_FILE* stream, Object* object)
         }
     }
 
-    if (obj_write_obj(object, stream) == -1) {
-        return -1;
-    }
-
-    if (PID_TYPE(object->pid) == OBJ_TYPE_CRITTER) {
-        combatData->whoHitMe = whoHitMe;
-    }
+    int writeResult = obj_write_obj(object, stream);
+    if (combatData != nullptr) combatData->whoHitMe = whoHitMe;
+    if (writeResult == -1) return -1;
 
     Inventory* inventory = &(object->data.inventory);
     for (int index = 0; index < inventory->length; index++) {
@@ -3408,6 +3402,8 @@ int loadDetachedObject(DB_FILE* stream, Object** result, Object* owner,
         && (owner == nullptr ? PID_TYPE(object->pid) == OBJ_TYPE_CRITTER : PID_TYPE(object->pid) == OBJ_TYPE_ITEM)
         && FID_TYPE(object->fid) == PID_TYPE(object->pid)
         && object->frame >= 0
+        && object->lightDistance >= 0 && object->lightDistance <= 8
+        && object->lightIntensity >= 0
         && (object->sid == -1 || (object->sid >= 0 && SID_TYPE(object->sid) < SCRIPT_TYPE_COUNT))
         && (object->tile == -1 || hexGridTileIsValid(object->tile))
         && elevationIsValid(object->elevation)
