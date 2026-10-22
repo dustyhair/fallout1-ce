@@ -193,8 +193,10 @@ The isolated data directory supplies `master.dat`, `critter.dat`, `fallout.cfg`
 and a lower-case `data/` tree. Disable TTS in its configuration, use empty test
 save directories and copy game data before running; do not point a fixture at
 an installed campaign profile. Each driver creates further isolated profiles
-and prints their paths. Successful test copies and resolved debugging artifacts
-are disposable; retain concise commands, candidate hashes and results instead.
+and prints their paths. Successful runs remove those generated copies by default;
+use `--keep-profiles` to retain them. Failures and directories supplied with
+`--load-profile-root` remain available. Remove resolved debugging artifacts after
+recording concise commands, candidate hashes and results.
 
 The October 22 expanded two-player matrix passed all 50 native process pairs
 and its headless core gate on one pinned candidate. Further fixes receive

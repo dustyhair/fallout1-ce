@@ -425,6 +425,8 @@ def main():
                         help='retain the stock STIMPACK program on the nested travel item across save/load')
     parser.add_argument('--load-profile-root', type=pathlib.Path,
                         help='retry only the load wave of an existing fixture, retaining its save proofs')
+    parser.add_argument('--keep-profiles', action='store_true',
+                        help='keep generated game copies after success; failures and --load-profile-root are always retained')
     args = parser.parse_args()
     if args.real_item_script and not args.travel:
         parser.error('--real-item-script requires --travel')
@@ -481,6 +483,9 @@ def main():
           f'tls_processes={args.players * 2} remote_objects={args.players - 1} '
           f'save_digest={save_digest} load_digest={load_digest} exact_player_states=1 '
           f'saved_slot_unchanged=1 root={root}', flush=True)
+    if args.load_profile_root is None and not args.keep_profiles:
+        shutil.rmtree(root)
+        print(f'NATIVE_ROSTER_SAVE_PROFILES_REMOVED root={root}', flush=True)
 
 
 if __name__ == '__main__':

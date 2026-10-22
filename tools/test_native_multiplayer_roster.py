@@ -331,6 +331,7 @@ def main():
     parser.add_argument('--encounter', action='store_true', help='Run a bounded real native encounter with one authenticated attack and end turn from each of four players.')
     parser.add_argument('--companions', action='store_true', help='Apply first native companion membership on all four processes after restoring an empty native party.')
     parser.add_argument('--story', action='store_true', help='Run one real movie inside a held resolver scope and reconnect the last player before its completion ACK.')
+    parser.add_argument('--keep-profiles', action='store_true', help='Keep generated game copies after a successful run; failures are always retained.')
     args = parser.parse_args()
     if (args.trade or args.rewards or args.encounter or args.companions) and args.players != 4:
         parser.error('--trade, --rewards, --encounter and --companions require --players 4')
@@ -344,6 +345,9 @@ def main():
     pinned = root / 'fallout-ce-fixture'
     shutil.copy2(args.binary.resolve(), pinned)
     run_fixture(pinned, args.data_root.resolve(), args.players, args.port, args.travel, root, args.reconnect, args.combat, args.rest, args.story, args.trade, args.rewards, args.encounter, args.companions)
+    if not args.keep_profiles:
+        shutil.rmtree(root)
+        print(f'NATIVE_ROSTER_PROFILES_REMOVED root={root}', flush=True)
 
 
 if __name__ == '__main__':
