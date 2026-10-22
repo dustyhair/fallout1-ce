@@ -231,11 +231,25 @@ use `--keep-profiles` to retain them. Failures and directories supplied with
 recording concise commands, candidate hashes and results.
 
 The October 22 expanded two-player matrix passed all 50 native process pairs
-and its headless core gate on one pinned candidate. Further fixes receive
-targeted reruns at their affected boundaries. Reproduce the full matrix with
+and its headless core gate, then passed again after the world-map and native
+timer fixes. Further fixture-only changes receive targeted reruns. Reproduce the full matrix with
 `FALLOUT_CAMPAIGN_FULL=1 bash tools/run_multiplayer_compatibility_campaign.sh`
 and its binary, isolated data and output-directory arguments. This is fixture
 coverage, not a full ordinary campaign run.
+
+The cross-host wrapper runs three local processes and player four on a second
+Linux machine, using native TLS through a private SSH reverse tunnel. Both
+machines build the same source checkpoint, using GCC 15 locally and GCC 13
+remotely. Startup, travel and authenticated reconnect pass, as does a combined
+wave with rest, trade, rewards, combat, companions, native dialogue and loot.
+All four digests agree and guest rule counters remain zero. Movies are omitted
+from this distributed fixture. This checks a second native build and machine;
+it is not a prolonged session over an unreliable network.
+
+`tools/test_native_multiplayer_crosshost.py --help` lists the isolated remote
+binary, data and scratch paths it requires. Build and copy clean patch data
+there first, using matching read-only game archives. The wrapper closes its
+tunnel and removes successful local and remote game copies by default.
 
 ## Remaining acceptance
 
