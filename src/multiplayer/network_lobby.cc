@@ -1211,7 +1211,7 @@ std::optional<WorldSnapshot> NetworkLobby::takeAuthoritativeState()
 bool NetworkLobby::confirmStoryPresentationCompleted(std::uint64_t revision)
 {
     if (_mode != NetworkLaunchMode::Join || _state != NetworkLobbyState::Ready
-        || !_startRequested || !_localSheet.has_value() || revision == 0) return false;
+        || !_startRequested || !_localSheet.has_value() || _recovering || revision == 0) return false;
     std::vector<std::uint8_t> body;
     appendUInt32(body, _localSheet->playerId.value);
     appendUInt64(body, revision);
@@ -1355,6 +1355,10 @@ bool NetworkLobby::reattachPeerTransport(NetworkPeerStream peer)
     slot.error = NetworkLobbyError::None;
     slot.checkpointRequired = true;
     slot.publishedApplicationBoundary = acknowledgedEvent(peer.playerId);
+    // Presentation metadata is outside the event journal. The replacement
+    // stream must receive its recovery checkpoint before confirming it.
+    slot.publishedEndingRevision = 0;
+    slot.publishedStoryRevision = 0;
     return true;
 }
 
@@ -1770,11 +1774,13 @@ void NetworkLobby::handlePacket(const Packet& packet)
             std::uint64_t revision = readUInt64(body, 4);
             if (rosterHost()) {
                 RosterPeer& peer = _rosterPeers[sender.value - 1];
+                // Old duplicates can remain queued when the host advances to
+                // the next presentation after every player's first completion.
+                if (revision == peer.acknowledgedStoryRevision) return;
                 if (revision != peer.publishedStoryRevision) {
                     fail(NetworkLobbyError::ProtocolError);
                     return;
                 }
-                if (revision == peer.acknowledgedStoryRevision) return;
                 if (std::count_if(_storyCompletions.begin(), _storyCompletions.end(),
                         [sender](const auto& completed) { return completed.playerId == sender; })
                         >= static_cast<std::ptrdiff_t>(kMaxQueuedStoryCompletionsPerPeer)) {

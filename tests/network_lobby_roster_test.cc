@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <functional>
@@ -598,11 +599,24 @@ void testDuplicateStoryAcknowledgementsDoNotStarvePeers()
         expect(std::count_if(completions.begin(), completions.end(), [id](const auto& completed) {
             return completed.playerId == PlayerId { id } && completed.revision == 7;
         }) == 1, "each published presentation completion is delivered exactly once per player");
+    expect(party.host.nextReceiveSequence(PlayerId { 2 }) < party.guest(PlayerId { 2 }).nextSendSequence(),
+        "duplicate completion frames remain queued after first presentation completes");
+    movie.story.revision = 8;
+    expect(party.host.sendAuthoritativeState(movie), "host publishes following presentation before all old duplicates drain");
     expect(waitUntil([&] { party.poll(); }, [&] {
         return party.host.nextReceiveSequence(PlayerId { 2 }) == party.guest(PlayerId { 2 }).nextSendSequence();
     }) && !party.host.takeStoryPresentationCompleted().has_value(),
         "all repeated acknowledgements drain without growing completion queue");
     expect(party.host.connectedPeerIds().size() == 3, "duplicate completion acknowledgement is harmless and bounded");
+    completions.clear();
+    for (auto& guest : party.guests)
+        expect(guest.confirmStoryPresentationCompleted(8), "every guest confirms the following presentation");
+    expect(waitUntil([&] {
+        party.poll();
+        while (auto completed = party.host.takeStoryPresentationCompleted()) completions.push_back(*completed);
+    }, [&] { return completions.size() == 3; }), "following presentation accepts every guest after stale duplicates drain");
+    expect(std::all_of(completions.begin(), completions.end(), [](const auto& completed) { return completed.revision == 8; }),
+        "old duplicate completions never satisfy the following presentation");
 }
 
 void testNonJournaledEndingSurvivesReconnect()
@@ -634,6 +648,11 @@ void testNonJournaledEndingSurvivesReconnect()
         "terminal aggregation waits for absent reserved guest even when journal cursor is unchanged");
 
     reattachGuest(party, PlayerId { 4 }, EventSequence {});
+    const auto beforeDeferredCompletion = guest.nextSendSequence();
+    expect(!guest.confirmStoryPresentationCompleted(7)
+            && guest.nextSendSequence() == beforeDeferredCompletion
+            && guest.recoveryInProgress(),
+        "retained presentation completion waits for replacement recovery without consuming stream sequence");
     auto request = party.host.takePeerRecoveryRequest();
     expect(request.has_value() && party.host.sendRecovery(request->playerId, request->lastApplied, ending),
         "terminal reconnect forces complete state despite no missing journal events");
@@ -689,6 +708,44 @@ void testReconnectCannotAcknowledgeUnpublishedState()
         "false replacement-stream ACK preserves other peers and canonical history");
 }
 
+void testReconnectCannotAcknowledgeOldStreamPresentation()
+{
+    for (bool endingAcknowledgement : { false, true }) {
+        Party party;
+        WorldSnapshot presentation = party.checkpoint();
+        presentation.phase = SessionPhase::Ending;
+        presentation.phaseRevision = 9;
+        presentation.story.active = true;
+        presentation.story.revision = 7;
+        expect(party.host.sendAuthoritativeState(presentation), "host publishes presentation on original streams");
+        auto& guest = party.guest(PlayerId { 4 });
+        expect(guest.disconnectForReconnect(), "fourth slot disconnects without consuming original presentation");
+        expect(waitUntil([&] { party.poll(); }, [&] { return !party.host.peerConnected(PlayerId { 4 }); }),
+            "host retires the stream carrying unconsumed presentation");
+        reattachGuest(party, PlayerId { 4 }, EventSequence {});
+        auto stream = guest.takePeerStream(kHostPlayerId);
+        expect(stream.has_value(), "negative presentation fixture obtains replacement client stream");
+        ProtocolEnvelope acknowledgement;
+        acknowledgement.kind = MessageKind::Snapshot;
+        acknowledgement.sessionId = party.session;
+        acknowledgement.sequence = stream->nextSendSequence;
+        acknowledgement.payload = endingAcknowledgement
+            ? Packet { 0, 4, 5, 0, 0, 0, 0, 9 }
+            : Packet { 0, 4, 6, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 7 };
+        Packet packet;
+        expect(encodeEnvelope(acknowledgement, packet) == ProtocolError::None
+                && stream->transport->send(std::move(packet)) == TransportSendResult::Sent,
+            "replacement stream sends completion before recovery publication");
+        expect(waitUntil([&] { party.poll(); stream->transport->poll(); }, [&] { return !party.host.peerConnected(PlayerId { 4 }); }),
+            endingAcknowledgement ? "replacement stream cannot confirm ending published only on original stream"
+                                  : "replacement stream cannot confirm story published only on original stream");
+        expect(party.host.acknowledgedEndingPhaseRevision(PlayerId { 4 }) == 0
+                && !party.host.takeStoryPresentationCompleted().has_value()
+                && party.host.connectedPeerIds().size() == 2 && party.host.state() == NetworkLobbyState::Ready,
+            "unpublished replacement-stream completion preserves honest peers and pending presentation");
+    }
+}
+
 } // namespace
 
 int main()
@@ -705,6 +762,7 @@ int main()
         testDuplicateStoryAcknowledgementsDoNotStarvePeers();
         testNonJournaledEndingSurvivesReconnect();
         testReconnectCannotAcknowledgeUnpublishedState();
+        testReconnectCannotAcknowledgeOldStreamPresentation();
         std::cout << "Four-player TLS gameplay lobby tests passed\n";
         return 0;
     } catch (const std::exception& error) {
