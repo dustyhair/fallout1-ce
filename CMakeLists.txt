@@ -255,6 +255,12 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                     "${CMAKE_CURRENT_BINARY_DIR}")
             set_tests_properties(native-worldmap-disconnect PROPERTIES TIMEOUT 600)
 
+            add_test(NAME native-initial-animation-gate
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_initial_animation_gate.py"
+                    "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(native-initial-animation-gate PROPERTIES TIMEOUT 600)
+
             add_test(NAME native-shared-rest-timers
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_shared_rest_timers.py"

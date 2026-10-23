@@ -55,6 +55,7 @@ bool networkWorldRestoreMultiplayerSave(const MultiplayerSaveSidecar& sidecar,
 bool networkWorldRestoreMultiplayerSave(const MultiplayerSaveSidecar& sidecar,
     const std::vector<std::pair<PlayerId, Object*>>& savedRemoteActors);
 bool networkWorldBeginEnding();
+void networkWorldFreezeInitialClock(bool freeze);
 const StoryPresentationState& networkWorldStory();
 bool networkWorldBeginStory(StoryPresentationState state);
 bool networkWorldCompleteStory(PlayerId player, std::uint64_t revision);

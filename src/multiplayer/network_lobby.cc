@@ -157,6 +157,7 @@ void NetworkLobby::resetSession(NetworkLaunchMode mode, SessionId sessionId)
     _lastAppliedEventSequence = {};
     _lastDeliveredEventSequence = {};
     _latestReceivedCheckpoint = {};
+    _terminalCheckpointReceived = false;
     _acknowledgedEndingPhaseRevision = 0;
     _storyCompletions.clear();
     _acknowledgedEvents.clear();
@@ -1103,10 +1104,10 @@ bool NetworkLobby::sendRecovery(EventSequence lastApplied, const WorldSnapshot& 
         }
         std::vector<std::uint8_t> encodedSnapshot;
         if (encodeSnapshot(snapshot, encodedSnapshot) != SnapshotError::None) return false;
-        if (rosterHost()) notePublishedSnapshot(_sendTarget, snapshot);
         if (!sendRecoveryMessage(static_cast<std::uint8_t>(RecoveryMessageType::Snapshot), encodedSnapshot)) {
             return false;
         }
+        if (rosterHost()) notePublishedSnapshot(_sendTarget, snapshot);
         SnapshotDigestResult digest = computeSnapshotDigest(snapshot);
         if (digest) {
             _diagnostics.recordStateChecksum(ProtocolDiagnosticDirection::ChecksumSent,
@@ -1166,9 +1167,6 @@ bool NetworkLobby::sendAuthoritativeState(const WorldSnapshot& snapshot)
     if (encodeSnapshot(snapshot, payload) != SnapshotError::None) {
         return false;
     }
-    if (rosterHost()) {
-        for (PlayerId peer : connectedPeerIds()) notePublishedSnapshot(peer, snapshot);
-    }
     ProtocolEnvelope envelope;
     envelope.kind = MessageKind::Combat;
     envelope.sessionId = _sessionId;
@@ -1179,6 +1177,12 @@ bool NetworkLobby::sendAuthoritativeState(const WorldSnapshot& snapshot)
         _diagnostics.recordStateChecksum(ProtocolDiagnosticDirection::ChecksumSent,
             snapshot.lastIncludedEvent, digest.digest);
     }
+    if (rosterHost()) {
+        for (PlayerId peer : connectedPeerIds()) {
+            if (sendToRosterPeer(peer, envelope)) notePublishedSnapshot(peer, snapshot);
+        }
+        return _state == NetworkLobbyState::Ready;
+    }
     return sendGameplayEnvelope(std::move(envelope));
 }
 
@@ -1186,6 +1190,10 @@ void NetworkLobby::notePublishedSnapshot(PlayerId playerId, const WorldSnapshot&
 {
     if (!rosterHost() || playerId.value < 2 || sheet(playerId) == nullptr) return;
     RosterPeer& peer = _rosterPeers[playerId.value - 1];
+    if (!peer.initialCheckpointPublished) {
+        peer.initialCheckpointPublished = true;
+        peer.initialCheckpointBoundary = snapshot.lastIncludedEvent;
+    }
     notePublishedEvent(playerId, snapshot.lastIncludedEvent);
     peer.publishedEndingRevision = snapshot.phase == SessionPhase::Ending ? snapshot.phaseRevision : 0;
     if (snapshot.story.active) peer.publishedStoryRevision = snapshot.story.revision;
@@ -1316,6 +1324,7 @@ bool NetworkLobby::reattachTransport(std::unique_ptr<Transport> transport)
         _transport->close();
     }
     _transport = std::move(transport);
+    _terminalCheckpointReceived = false;
     _nextSendSequence = 2;
     _nextReceiveSequence = 2;
     _error = NetworkLobbyError::None;
@@ -1354,6 +1363,9 @@ bool NetworkLobby::reattachPeerTransport(NetworkPeerStream peer)
     slot.nextReceive = peer.nextReceiveSequence;
     slot.error = NetworkLobbyError::None;
     slot.checkpointRequired = true;
+    slot.initialCheckpointPublished = false;
+    slot.initialCheckpointApplied = false;
+    slot.initialCheckpointBoundary = {};
     slot.publishedApplicationBoundary = acknowledgedEvent(peer.playerId);
     // Presentation metadata is outside the event journal. The replacement
     // stream must receive its recovery checkpoint before confirming it.
@@ -1399,6 +1411,14 @@ EventSequence NetworkLobby::acknowledgedEvent(PlayerId playerId) const
 {
     auto found = _acknowledgedEvents.find(playerId);
     return found != _acknowledgedEvents.end() ? found->second : EventSequence {};
+}
+
+bool NetworkLobby::terminalCheckpointReceived() const { return _terminalCheckpointReceived; }
+
+bool NetworkLobby::peerInitialCheckpointApplied(PlayerId playerId) const
+{
+    return rosterHost() && peerConnected(playerId)
+        && _rosterPeers[playerId.value - 1].initialCheckpointApplied;
 }
 
 std::size_t NetworkLobby::queuedPeerEventCount() const { return _peerEvents.size(); }
@@ -1580,6 +1600,7 @@ void NetworkLobby::stop()
     _peerSnapshots.clear();
     _authoritativeStates.clear();
     _latestReceivedCheckpoint = {};
+    _terminalCheckpointReceived = false;
     _lastDeliveredEventSequence = {};
     _recovering = false;
     _eventJournal.clear();
@@ -1765,6 +1786,11 @@ void NetworkLobby::handlePacket(const Packet& packet)
                 return;
             }
             _acknowledgedEvents[sender] = applied;
+            if (rosterHost()) {
+                auto& peer = _rosterPeers[sender.value - 1];
+                if (peer.initialCheckpointPublished && applied.value >= peer.initialCheckpointBoundary.value)
+                    peer.initialCheckpointApplied = true;
+            }
             return;
         }
         if (type == RecoveryMessageType::StoryCompleted) {
@@ -1827,6 +1853,7 @@ void NetworkLobby::handlePacket(const Packet& packet)
                 fail(NetworkLobbyError::ProtocolError);
                 return;
             }
+            if (snapshot.snapshot.phase == SessionPhase::Ending) _terminalCheckpointReceived = true;
             _nextExpectedEventSequence = snapshot.snapshot.lastIncludedEvent.value + 1;
             _latestReceivedCheckpoint = snapshot.snapshot.lastIncludedEvent;
             SnapshotDigestResult digest = computeSnapshotDigest(snapshot.snapshot);
@@ -1869,6 +1896,7 @@ void NetworkLobby::handlePacket(const Packet& packet)
             fail(NetworkLobbyError::ProtocolError);
             return;
         }
+        if (state.snapshot.phase == SessionPhase::Ending) _terminalCheckpointReceived = true;
         // Receiving a complete state establishes the covered receive boundary,
         // but application and its acknowledgement still belong to the engine.
         _latestReceivedCheckpoint.value = std::max(_latestReceivedCheckpoint.value,

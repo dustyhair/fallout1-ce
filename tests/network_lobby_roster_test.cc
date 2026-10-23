@@ -7,6 +7,9 @@
 #include <thread>
 
 #include "multiplayer/gameplay_wire.h"
+#include "multiplayer/initial_world_clock.h"
+#include "multiplayer/combat_turn_controller.h"
+#include "multiplayer/dialogue_vote_controller.h"
 #include "multiplayer/host_roster_bootstrap.h"
 #include "multiplayer/roster_network_lobby.h"
 
@@ -215,6 +218,85 @@ void applyEvents(Party& party, std::uint64_t last, std::array<std::uint64_t, 3>&
         for (auto sequence : applied) if (sequence != last) return false;
         return true;
     }), "all guests apply the same host event sequence");
+}
+
+void testInitialClockKeepsLoadedDeadlines()
+{
+    InitialWorldClock clock;
+    clock.freeze(1000);
+    CombatTurnState saved;
+    saved.revision = 7;
+    saved.round = 2;
+    saved.remainingMilliseconds = 12500;
+    saved.initiative = { { EntityId { 3 }, PlayerId { 3 } } };
+    CombatTurnController turns;
+    expect(turns.restore(saved, clock.now(1000)), "saved native turn restores on frozen loading clock");
+    DialogueVoteController votes;
+    expect(votes.begin(1, PlayerId { 3 }, kHostPlayerId, { kHostPlayerId, PlayerId { 3 } }, 2,
+        DialogueVotingPolicy::TalkerDecides, clock.now(1000) + 12500), "dialogue clock control begins");
+    expect(turns.snapshot(clock.now(181000)).remainingMilliseconds == 12500
+        && turns.expirePlayerTurn(PlayerId { 3 }, EntityId { 3 }, 7, clock.now(181000)) == CombatTurnResult::NotExpired
+        && !votes.resolve(clock.now(181000)), "three-minute initial load consumes no combat or dialogue deadline");
+    clock.resume(181000);
+    expect(turns.snapshot(clock.now(186000)).remainingMilliseconds == 7500,
+        "resumed native turn keeps its full saved remaining duration");
+    expect(turns.expirePlayerTurn(PlayerId { 3 }, EntityId { 3 }, 7, clock.now(193500)) == CombatTurnResult::Accepted,
+        "native timeout resumes after the retained duration");
+    clock.reset();
+    expect(clock.now(200000) == 200000, "cancel or new world removes prior loading offset");
+    clock.freeze(200000);
+    clock.resume(200100);
+    clock.resume(200200);
+    expect(clock.now(200300) == 200200, "release is idempotent and later reconnect time keeps advancing");
+}
+
+void testInitialCheckpointReadinessPerStream()
+{
+    Party party;
+    for (std::uint32_t id = 2; id <= 4; ++id)
+        expect(!party.host.peerInitialCheckpointApplied(PlayerId { id }), "TLS admission alone does not establish native readiness");
+    auto& third = party.guest(PlayerId { 3 });
+    expect(third.confirmSnapshotApplied({}) && third.sendChatMessage("after unpublished zero ACK"),
+        "client queues raw zero boundary before any publication");
+    expect(waitUntil([&] { party.poll(); }, [&] { return party.host.takeChatMessage().has_value(); }),
+        "host drains unpublished zero ACK before its following chat");
+    expect(!party.host.peerInitialCheckpointApplied(PlayerId { 3 }), "unpublished zero ACK cannot establish readiness");
+    auto snapshot = party.checkpoint();
+    expect(party.host.sendAuthoritativeState(snapshot), "host queues first complete checkpoint on each stream");
+    std::array<bool, 3> received {};
+    expect(waitUntil([&] {
+        party.poll();
+        for (std::size_t n = 0; n < party.guests.size(); ++n)
+            if (party.guests[n].takeAuthoritativeState()) received[n] = true;
+    }, [&] { return std::all_of(received.begin(), received.end(), [](bool v) { return v; }); }),
+        "all four-actor initial checkpoints arrive independently");
+    expect(!party.host.peerInitialCheckpointApplied(PlayerId { 3 }), "publication does not reuse old zero ACK");
+    for (std::uint32_t id : { 2, 4, 3 }) {
+        expect(party.guest(PlayerId { id }).confirmSnapshotApplied({}), "native client confirms its own zero checkpoint");
+        expect(waitUntil([&] { party.poll(); }, [&] { return party.host.peerInitialCheckpointApplied(PlayerId { id }); }),
+            "authenticated applied zero ACK establishes only its stream readiness");
+        if (id != 3) expect(!party.host.peerInitialCheckpointApplied(PlayerId { 3 }), "other players cannot satisfy late third player");
+    }
+    expect(party.host.sendLocalFacing(1), "ready roster advances monotonic application cursor");
+    std::array<std::uint64_t, 3> applied {};
+    applyEvents(party, 1, applied);
+    expect(waitUntil([&] { party.poll(); }, [&] { return party.host.acknowledgedEvent(PlayerId { 4 }).value == 1; }),
+        "fourth player applies nonzero cursor before reconnect");
+    expect(party.guest(PlayerId { 4 }).disconnectForReconnect(), "ready fourth player disconnects cleanly");
+    expect(waitUntil([&] { party.poll(); }, [&] { return !party.host.peerConnected(PlayerId { 4 }); }), "host detects fourth stream close");
+    reattachGuest(party, PlayerId { 4 }, EventSequence { 1 });
+    expect(!party.host.peerInitialCheckpointApplied(PlayerId { 4 })
+        && party.host.acknowledgedEvent(PlayerId { 4 }).value == 1
+        && party.host.peerInitialCheckpointApplied(PlayerId { 2 }),
+        "replacement stream resets only readiness while preserving all monotonic ACK cursors");
+    snapshot = party.checkpoint();
+    expect(party.host.sendRecovery(PlayerId { 4 }, EventSequence { 1 }, snapshot), "replacement receives its own strict checkpoint");
+    std::optional<WorldSnapshot> recovered;
+    expect(waitUntil([&] { party.poll(); if (!recovered) recovered = party.guest(PlayerId { 4 }).takePeerSnapshot(); },
+        [&] { return recovered.has_value() && !party.guest(PlayerId { 4 }).recoveryInProgress(); }), "replacement recovery arrives");
+    expect(party.guest(PlayerId { 4 }).confirmSnapshotApplied(recovered->lastIncludedEvent), "replacement applies current checkpoint");
+    expect(waitUntil([&] { party.poll(); }, [&] { return party.host.peerInitialCheckpointApplied(PlayerId { 4 }); }),
+        "only replacement's own applied checkpoint renews readiness");
 }
 
 void testCommandsEventsCheckpointsAndTargetedRecovery()
@@ -988,6 +1070,8 @@ void testReconnectCannotAcknowledgeOldStreamPresentation()
 int main()
 {
     try {
+        testInitialClockKeepsLoadedDeadlines();
+        testInitialCheckpointReadinessPerStream();
         testCommandsEventsCheckpointsAndTargetedRecovery();
         testSourceAndActorAuthentication();
         testAcknowledgementSpoofAndCommandQueueBounds();

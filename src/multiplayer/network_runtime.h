@@ -33,6 +33,8 @@ bool networkRuntimeConnected();
 bool networkRuntimeHostWorldActive();
 bool networkRuntimeSaveAllowed();
 bool networkRuntimeSimulationStopped();
+bool networkRuntimeInitialWorldWaiting();
+bool networkRuntimeInitialAnimationDrainAllowed();
 MultiplayerSaveError networkRuntimeCaptureSave(std::uint64_t generation,
     std::uint64_t saveDatDigest,
     MultiplayerSaveSidecar& sidecar);

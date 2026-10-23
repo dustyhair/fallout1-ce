@@ -2860,7 +2860,8 @@ static int anim_animate(Object* obj, int anim, int animationSequenceIndex, int f
 // 0x417498
 void object_animate()
 {
-    if (multiplayer::networkRuntimeSimulationStopped()) return;
+    if (multiplayer::networkRuntimeSimulationStopped()
+        && !multiplayer::networkRuntimeInitialAnimationDrainAllowed()) return;
     if (curr_sad == 0) {
         return;
     }

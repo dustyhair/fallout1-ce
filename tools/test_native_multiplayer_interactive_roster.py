@@ -90,7 +90,7 @@ class NativeSession:
                 config = re.sub(r'(?m)^' + key + r'\s*=.*$', key + '=' + value, config)
             (directory / 'fallout.cfg').write_text(config.replace('enabled=1', 'enabled=0'))
             endpoint = f'--multiplayer-host={self.port}' if player == 1 else f'--multiplayer-join=127.0.0.1:{self.port}'
-            command = ['timeout', '--kill-after=5s', '180s', 'xvfb-run', '-a', '--server-args=-screen 0 640x480x24',
+            command = ['timeout', '--kill-after=5s', f'{getattr(self, "process_timeout_seconds", 180)}s', 'xvfb-run', '-a', '--server-args=-screen 0 640x480x24',
                        'sh', '-c', 'printf %s "$DISPLAY" > display; printf %s "$XAUTHORITY" > xauthority; exec "$@"',
                        'sh', './fallout-ce', endpoint, '--multiplayer-players=4',
                        f'--agent-command-file={directory}/commands', f'--agent-journal={directory}/journal.jsonl']
@@ -123,7 +123,14 @@ class NativeSession:
             time.sleep(0.5)
         raise RuntimeError('ordinary New Game / Take Character / lobby flow did not enter all four worlds')
 
+    def wait_for_world_ready(self):
+        # A world journal can appear while the host still holds the initial
+        # checkpoint barrier. Ordinary actions wait for its public release.
+        self.wait(lambda: 'MULTIPLAYER: ALL PLAYERS READY' in self.log(1),
+                  'host initial native world readiness')
+
     def verify_entry(self):
+        self.wait_for_world_ready()
         states = [self.state(player) for player in self.processes]
         if {state['local_player_id'] for state in states} != {1, 2, 3, 4}:
             raise RuntimeError('ordinary session lacks four distinct authenticated identities')

@@ -120,6 +120,7 @@ def resume(session):
             session.input(player, 'key space')
         time.sleep(0.5)
     session.wait(lambda: converged(session), 'ordinary host Load Game and guest character-lobby resume')
+    session.wait_for_world_ready()
 
 
 def main():

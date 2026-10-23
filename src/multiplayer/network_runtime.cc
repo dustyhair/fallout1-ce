@@ -402,6 +402,10 @@ struct AgentStartupProbeState {
     bool liveProbeActive = false;
 };
 AgentStartupProbeState agentStartupProbe;
+bool initialHostWorldWaiting = false;
+bool initialSetupAnimationDrain = false;
+bool initialHostCanceled = false;
+std::optional<WorldSnapshot> initialWorldCheckpoint;
 int smokeWeaponPid = 0;
 std::string smokeNativeWeaponFamily;
 int smokeNativeDenseMap = -1;
@@ -1316,11 +1320,11 @@ void reportAgentStartupProbe()
     }
     char text[768];
     std::snprintf(text, sizeof(text),
-        "{\"local\":%u,\"session\":%llu,\"world_active\":%d,\"replica_ready\":%d,"
+        "{\"local\":%u,\"session\":%llu,\"world_active\":%d,\"replica_ready\":%d,\"startup_waiting\":%d,"
         "\"queued_events\":%zu,\"queued_checkpoints\":%zu,\"queued_recovery_snapshots\":%zu,\"applied\":%llu,"
         "\"credential_valid\":%d,\"credential_unchanged\":%d,\"pin_valid\":%d,\"pin_unchanged\":%d,"
         "\"live_probe_active\":%d,\"live_scripts\":%u,\"live_attacks\":%u,\"live_rng\":%u}",
-        local.value, static_cast<unsigned long long>(currentSession.value), networkWorldActive(), replicaWorldReady,
+        local.value, static_cast<unsigned long long>(currentSession.value), networkWorldActive(), replicaWorldReady, initialHostWorldWaiting,
         lobby.queuedPeerEventCount(), lobby.queuedAuthoritativeStateCount(), lobby.queuedRecoverySnapshotCount(),
         static_cast<unsigned long long>(lobby.lastAppliedEvent().value), credentialValid, credentialUnchanged,
         pin.has_value(), pinUnchanged, agentStartupProbe.liveProbeActive,
@@ -2197,6 +2201,23 @@ static bool runNativeLethalHazard(Object* victim)
     return passed;
 }
 
+static void pumpInitialWorldWaiting()
+{
+    presentPendingGameChatMessages();
+    while (auto command = lobby.takePeerCommand()) {
+        auto result = networkWorldProcessCommand(*command);
+        lobby.sendCommandOutcome(command->playerId, std::move(result));
+    }
+    if (!initialWorldCheckpoint.has_value()) return;
+    while (auto request = lobby.takePeerRecoveryRequest())
+        lobby.sendRecovery(request->playerId, request->lastApplied, *initialWorldCheckpoint);
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= nextAuthoritativeState) {
+        lobby.sendAuthoritativeState(*initialWorldCheckpoint);
+        nextAuthoritativeState = now + std::chrono::milliseconds(250);
+    }
+}
+
 void networkRuntimeBackgroundProcess()
 {
     if (snapshotCapacityFailed()) {
@@ -2232,7 +2253,19 @@ void networkRuntimeBackgroundProcess()
     }
 
     lobby.poll();
+    if (launchOptions.mode == NetworkLaunchMode::Join && !networkWorldActive()
+        && lobby.terminalCheckpointReceived()) {
+        initialHostCanceled = true;
+        game_user_wants_to_quit = 2;
+        setStatus("MULTIPLAYER START CANCELED BY HOST");
+        return;
+    }
     pollReconnect();
+    if (initialHostWorldWaiting) {
+        pumpInitialWorldWaiting();
+        reportAgentWorldState();
+        return;
+    }
     if (lobby.state() == NetworkLobbyState::Disconnected) {
         storyCompletionSent = 0;
         pendingLocalItemDrop.reset();
@@ -2998,6 +3031,7 @@ void networkRuntimeBackgroundProcess()
                     static_cast<int>(state->phase));
                 debug_printf("Multiplayer authoritative state could not be applied.\n");
             } else {
+                const bool firstNativeCheckpoint = !replicaWorldReady;
                 replicaWorldReady = true;
                 while (!pendingTheftPresentations.empty()
                     && pendingTheftPresentations.front().first.value <= state->lastIncludedEvent.value) {
@@ -3021,7 +3055,7 @@ void networkRuntimeBackgroundProcess()
                 // A complete applied checkpoint supersedes every covered event,
                 // including replay events rendered obsolete by a map arrival.
                 // Keeping the old cursor would strand all later acknowledgements.
-                if (state->lastIncludedEvent.value > lobby.lastAppliedEvent().value
+                if ((firstNativeCheckpoint || state->lastIncludedEvent.value > lobby.lastAppliedEvent().value)
                     && !lobby.confirmSnapshotApplied(state->lastIncludedEvent)) {
                     debug_printf("Multiplayer authoritative checkpoint boundary could not be confirmed.\n");
                     lobby.abortRecovery();
@@ -3270,6 +3304,8 @@ void networkRuntimeRequestCombatTurnCheckpoint()
 
 bool networkRuntimeConfigure(int argc, char** argv)
 {
+    initialHostWorldWaiting = initialSetupAnimationDrain = initialHostCanceled = false;
+    initialWorldCheckpoint.reset();
     if (agentStartupProbe.liveProbeActive) engineExecutionProbeEnd();
     agentStartupProbe = {};
 #if !FALLOUT_ENABLE_MULTIPLAYER
@@ -8952,9 +8988,20 @@ bool networkRuntimeSaveAllowed()
 #endif
 }
 
+bool networkRuntimeInitialWorldWaiting()
+{
+    return initialHostWorldWaiting;
+}
+
+bool networkRuntimeInitialAnimationDrainAllowed()
+{
+    return initialHostWorldWaiting && initialSetupAnimationDrain && !snapshotCapacityFailed()
+        && networkWorldActive() && !networkWorldPartyDefeated() && game_user_wants_to_quit == 0;
+}
+
 bool networkRuntimeSimulationStopped()
 {
-    return !networkRuntimeSaveAllowed();
+    return initialHostWorldWaiting || !networkRuntimeSaveAllowed();
 }
 
 MultiplayerSaveError networkRuntimeCaptureSave(std::uint64_t generation,
@@ -9176,6 +9223,7 @@ void networkRuntimeEndHostSession()
     // Keep the listener and native recovery pump alive through the bounded
     // terminal handshake. A disconnect at death must not lose Ending or let
     // the reconnecting guest resume the last live checkpoint.
+    if (initialHostWorldWaiting) initialWorldCheckpoint = ending;
     bool sent = lobby.state() == NetworkLobbyState::Ready && lobby.sendAuthoritativeState(ending);
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (lobby.acknowledgedEndingPhaseRevision() != ending.phaseRevision
@@ -9651,8 +9699,98 @@ bool networkRuntimeStartRequested()
     return lobbyStarted && lobby.startRequested();
 }
 
+static bool waitForInitialRosterWorld()
+{
+    const bool mapWasEnabled = map_disable_bk_processes();
+    struct MapScope {
+        bool enabled;
+        ~MapScope() { if (enabled) map_enable_bk_processes(); }
+    } mapScope { mapWasEnabled };
+    const int width = std::min(520, screenGetWidth() - 20);
+    int window = win_add((screenGetWidth() - width) / 2, (screenGetHeight() - 150) / 2,
+        width, 150, colorTable[0], WINDOW_MODAL | WINDOW_MOVE_ON_TOP);
+    if (window == -1) return false;
+    struct WindowScope { int id; ~WindowScope() { win_delete(id); } } windowScope { window };
+    std::string previousStatus;
+    auto draw = [&] {
+        if (previousStatus == runtimeStatus) return;
+        previousStatus = runtimeStatus;
+        win_fill(window, 0, 0, width, 150, colorTable[0]);
+        win_border(window);
+        int font = text_curr();
+        text_font(103);
+        win_print(window, "WAITING FOR PLAYERS", 0, 20, 18, colorTable[21091]);
+        text_font(101);
+        win_print(window, runtimeStatus.c_str(), width - 40, 20, 52, colorTable[21204]);
+        win_print(window, "Press Esc to cancel and return to the main menu.", width - 40, 20, 112, colorTable[21204]);
+        text_font(font);
+        win_draw(window);
+    };
+    setStatus("Preparing the initial multiplayer checkpoint.");
+    draw();
+    const char* busyTest = std::getenv("FALLOUT_STARTUP_BUSY_TEST");
+    if (agentStartupProbeEnabled() && busyTest != nullptr && std::strcmp(busyTest, "1") == 0) {
+        Object* actor = networkWorldPlayerActor(kHostPlayerId);
+        if (actor == nullptr || register_begin(ANIMATION_REQUEST_RESERVED) != 0
+            || register_object_animate(actor, ANIM_WALK, 0) != 0 || register_end() != 0) return false;
+    }
+    const auto setupDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    bool drainedAnimation = false;
+    for (;;) {
+        // Completed native map-entry effects precede this initial full state.
+        while (auto event = networkWorldTakeDeferredEvent())
+            if (!lobby.publishDeferredEvent(std::move(*event))) return false;
+        WorldSnapshot checkpoint;
+        if (captureRuntimeCheckpoint(lobby.latestAuthoritativeEvent(), checkpoint)) {
+            initialWorldCheckpoint = std::move(checkpoint);
+            break;
+        }
+        if (networkWorldLastSnapshotCaptureDiagnostic().failure != SnapshotCaptureFailure::BusyObject
+            || std::chrono::steady_clock::now() >= setupDeadline || networkRuntimeFailed()
+            || game_user_wants_to_quit != 0) return false;
+        initialSetupAnimationDrain = true;
+        object_animate();
+        initialSetupAnimationDrain = false;
+        drainedAnimation = true;
+        if (get_input() == KEY_ESCAPE) return false;
+        renderPresent();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    if (drainedAnimation) std::fprintf(stderr, "NATIVE_STARTUP_BUSY_DRAIN_PASS strict_checkpoint=1 clock_held=1\n");
+    lobby.sendChatMessage("Waiting for all players to load. Host can press Esc to cancel.");
+    nextAuthoritativeState = {};
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(180);
+    for (;;) {
+        std::string waiting;
+        for (std::uint32_t id = 2; id <= configuredPlayers; ++id)
+            if (!lobby.peerInitialCheckpointApplied(PlayerId { id })) {
+                if (!waiting.empty()) waiting += ", ";
+                waiting += std::to_string(id);
+            }
+        if (waiting.empty()) {
+            lobby.sendChatMessage("All players are ready. The shared game is starting.");
+            setStatus("MULTIPLAYER: ALL PLAYERS READY");
+            return true;
+        }
+        setStatus("Waiting for players " + waiting + " to finish loading.");
+        draw();
+        if (get_input() == KEY_ESCAPE || game_user_wants_to_quit != 0
+            || networkRuntimeFailed() || std::chrono::steady_clock::now() >= deadline) {
+            setStatus("MULTIPLAYER START CANCELED: PLAYERS WERE NOT READY");
+            return false;
+        }
+        renderPresent();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+}
+
 bool networkRuntimeEnterWorld()
 {
+    if (initialHostCanceled) {
+        networkRuntimeDisconnect();
+        setStatus("MULTIPLAYER START CANCELED BY HOST");
+        return false;
+    }
     if (launchOptions.mode == NetworkLaunchMode::Disabled) {
         return true;
     }
@@ -9682,6 +9820,24 @@ bool networkRuntimeEnterWorld()
             }
         }
     }
+    nextHostCommandSequence = 1;
+    const bool waitForRoster = launchOptions.mode == NetworkLaunchMode::Host && configuredPlayers > 2;
+    initialHostWorldWaiting = waitForRoster;
+    struct InitialEntryScope {
+        bool waiting;
+        bool success = false;
+        ~InitialEntryScope() {
+            initialSetupAnimationDrain = false;
+            if (waiting && !success) {
+                if (networkWorldActive()) networkRuntimeEndHostSession();
+                networkWorldLeave();
+                networkRuntimeDisconnect();
+            }
+            initialHostWorldWaiting = false;
+            initialWorldCheckpoint.reset();
+            if (waiting && success) networkWorldFreezeInitialClock(false);
+        }
+    } initialEntry { waitForRoster };
     bool entered = configuredPlayers > 2
         ? networkWorldEnter(launchOptions.mode, networkRuntimePresentedPlayerId(), rosterSheets, !pendingLoadedSave.has_value())
         : networkWorldEnter(launchOptions.mode, *local, *peer, !pendingLoadedSave.has_value());
@@ -9689,6 +9845,7 @@ bool networkRuntimeEnterWorld()
         setStatus("MULTIPLAYER WORLD FAILED: COULD NOT PLACE PLAYER ROSTER");
         return false;
     }
+    if (waitForRoster) networkWorldFreezeInitialClock(true);
     if (configuredPlayers > 2) {
         for (PlayerId id : networkWorldPlayerIds()) {
             auto actor = networkWorldFindEntity(networkWorldPlayerActor(id));
@@ -9709,8 +9866,9 @@ bool networkRuntimeEnterWorld()
             return false;
         }
     }
+    if (waitForRoster && networkWorldPhase() != SessionPhase::Ending && !waitForInitialRosterWorld()) return false;
+    initialEntry.success = true;
     lastSentLocalRotation = -1;
-    nextHostCommandSequence = 1;
     lastSentCombatEndRevision = 0;
     nextAuthoritativeState = {};
     nextAgentWorldReport = {};
@@ -10578,7 +10736,7 @@ bool networkRuntimeBlockUnsupportedSharedModal(SharedModalKind kind)
 bool networkRuntimeWorldPaused()
 {
     return networkWorldActive()
-        && (networkWorldPhase() == SessionPhase::Ending || networkWorldSharedModalActive()
+        && (initialHostWorldWaiting || networkWorldPhase() == SessionPhase::Ending || networkWorldSharedModalActive()
             || (networkRuntimeIsGuestReplica()
                 && (!replicaWorldReady || networkWorldPhase() == SessionPhase::Combat)));
 }
@@ -10908,6 +11066,8 @@ bool networkRuntimeHandleLocalMoneyDrop(Object* source, Object* item, std::uint3
 
 void networkRuntimeLeaveWorld()
 {
+    initialHostWorldWaiting = initialSetupAnimationDrain = initialHostCanceled = false;
+    initialWorldCheckpoint.reset();
     if (agentStartupProbe.liveProbeActive) engineExecutionProbeEnd();
     agentStartupProbe = {};
     discardPendingLoadedSave();
@@ -10927,6 +11087,8 @@ void networkRuntimeLeaveWorld()
 
 void networkRuntimeStop()
 {
+    initialHostWorldWaiting = initialSetupAnimationDrain = initialHostCanceled = false;
+    initialWorldCheckpoint.reset();
     if (agentStartupProbe.liveProbeActive) engineExecutionProbeEnd();
     agentStartupProbe = {};
     set_background_processing_when_inactive(false);

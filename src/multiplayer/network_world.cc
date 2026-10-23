@@ -1,5 +1,6 @@
 #include "multiplayer/network_world.h"
 #include "multiplayer/network_runtime.h"
+#include "multiplayer/initial_world_clock.h"
 #include "multiplayer/character_advancement.h"
 #include "platform_compat.h"
 
@@ -85,10 +86,16 @@ std::unordered_map<EntityId, std::uint64_t, EntityIdHash> openLootTurns;
 bool combatActionResolving = false;
 constexpr std::uint64_t kCombatTurnDurationMilliseconds = 60000;
 
-std::uint64_t combatClockMilliseconds()
+InitialWorldClock initialWorldClock;
+
+std::uint64_t combatWallMilliseconds()
 {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+std::uint64_t combatClockMilliseconds()
+{
+    return initialWorldClock.now(combatWallMilliseconds());
 }
 std::vector<std::pair<EntityId, Object*>> worldDoors;
 std::vector<std::pair<EntityId, Object*>> worldScenery;
@@ -2238,6 +2245,7 @@ class NetworkCommandExecutor : public CommandExecutor {
 public:
     bool actorCanExecute(Object* actor, const GameCommand& command) const override
     {
+        if (networkRuntimeInitialWorldWaiting()) return false;
         // Closing a window and yielding a turn must remain possible after an
         // injury. Neither grants an incapacitated actor a new world action.
         if (std::holds_alternative<EndTurnCommand>(command.payload)) return true;
@@ -10952,6 +10960,12 @@ void networkWorldFinishPickup(Object* target, bool succeeded)
     pendingPickups.erase(pending);
 }
 
+void networkWorldFreezeInitialClock(bool freeze)
+{
+    if (freeze) initialWorldClock.freeze(combatWallMilliseconds());
+    else initialWorldClock.resume(combatWallMilliseconds());
+}
+
 AuthoritativeCommandResult networkWorldProcessCommand(const GameCommand& command)
 {
     std::vector<std::uint8_t> path;
@@ -13169,6 +13183,7 @@ std::optional<DirectTradeState> networkWorldDirectTradeState()
 
 void networkWorldLeave()
 {
+    initialWorldClock.reset();
     pendingCombatStart.reset();
     combatActionResolving = false;
     combatTurns.stop();

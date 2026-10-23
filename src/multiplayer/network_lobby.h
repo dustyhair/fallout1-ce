@@ -183,6 +183,8 @@ public:
     std::size_t queuedAuthoritativeStateCount() const;
     std::size_t queuedRecoverySnapshotCount() const;
     EventSequence acknowledgedEvent(PlayerId playerId) const;
+    bool peerInitialCheckpointApplied(PlayerId playerId) const;
+    bool terminalCheckpointReceived() const;
     void poll();
     bool disconnectForReconnect();
     void stop();
@@ -245,6 +247,9 @@ private:
         std::uint64_t publishedStoryRevision = 0;
         std::uint64_t acknowledgedStoryRevision = 0;
         bool checkpointRequired = false;
+        bool initialCheckpointPublished = false;
+        bool initialCheckpointApplied = false;
+        EventSequence initialCheckpointBoundary;
         EventSequence publishedApplicationBoundary;
     };
 
@@ -264,6 +269,7 @@ private:
     EventSequence _lastAppliedEventSequence;
     EventSequence _lastDeliveredEventSequence;
     EventSequence _latestReceivedCheckpoint;
+    bool _terminalCheckpointReceived = false;
     std::uint32_t _acknowledgedEndingPhaseRevision = 0;
     bool _roster = false;
     PlayerId _localPlayerId;

@@ -124,8 +124,8 @@ next event independently. Both cases pass five repeated runs. This covers real
 socket backpressure and targeted recovery; it does not simulate native map
 loading or a guest that keeps polling while its game stops applying events.
 
-Ordinary four-player input runs also let player three or four watch the full
-intro while the other three enter and move. After roughly 111 seconds, the
+Before the startup fix, ordinary four-player input runs let player three or
+four watch the full intro while the other three entered and moved. After roughly 111 seconds, the
 late guest applies its queued checkpoint, preserves its actor identities,
 session, reconnect credential and certificate pin, and resumes native mouse
 movement. The player-three run also checks native HP/AP, unchanged starting
@@ -134,14 +134,39 @@ stay zero during live simulation after entry; these counters exclude movie
 playback and initial native map loading. The opt-in journal probe records
 queue counts and credential-continuity booleans, without exposing credentials.
 
-A separate ordinary early-combat check found a startup readiness gap that is
-not yet fixed: player three's first sixty-second turn expired while that
-connected player's intro was still running, about 47 seconds before native
-world entry. No HP loss occurred in that run, and native catch-up later
-succeeded. The host currently starts simulation before every player has
-applied the initial checkpoint. The proposed fix must hold initial host
-simulation while continuing authenticated checkpoint, ACK and recovery
-traffic; it must preserve normal later reconnect behavior.
+An ordinary early-combat check found that player three's first sixty-second
+turn expired while that connected player's intro was still running, about 47
+seconds before native world entry. Initial three- and four-player entry now
+holds the host simulation until every current authenticated stream has applied
+its first complete checkpoint. Checkpoint publication must succeed before its
+ACK establishes readiness. The initial event-zero checkpoint is acknowledged
+explicitly. Replacement streams reset their own readiness while retaining
+monotonic event cursors, and later gameplay reconnects do not rearm the gate.
+
+The host displays the waiting player IDs and an Escape cancellation option.
+Checkpoint, recovery, chat and rejected-command traffic continue during the
+bounded wait. Native actor actions, scripts, timers and combat progression stay
+held. A strict snapshot blocked by a map-entry animation may drain only that
+setup animation for at most ten seconds; capacity, quit and defeat guards keep
+their stop behavior. A canceled startup publishes the existing Ending state
+when a complete checkpoint is available, disconnects the old lobby and skips
+recovery autosave. If setup cannot produce a valid checkpoint, the host closes
+the session without publishing a weaker state.
+
+`tools/test_native_multiplayer_delayed_entry.py BINARY CLEAN_DATA_ROOT
+--late-player 3 --busy-animation --early-combat --full-turn` passes with a
+111-second natural intro. The world stays unchanged during the wait, premature
+host and guest commands are rejected, and commands succeed after release.
+The late player's first native turn lasts 59,985 ms after its UI is ready.
+All four native actors, HP/AP, positions and starting inventories converge;
+credentials and certificate pins stay intact and live guest rule counters
+remain zero. `--cancel-retry` also passes: an intro guest and already-entered
+guests disconnect, no save bytes change, the old listener closes, and the same
+four processes use the ordinary menus to create a fresh session and roster.
+`--expect-readiness-gap` retains the historical counterfactual mode. Assetless
+TLS controls cover independent initial ACKs and stream replacement; clock
+controls preserve restored combat and dialogue controller deadlines. These
+controller checks do not claim persistence of native saves during combat.
 
 The registered map-exit conservation probe compiles the actual native world
 bridge against the current game objects. Rejected three- and four-player
@@ -463,9 +488,9 @@ now passes without widening transient-helper exceptions or disabling strict
 script/identity checks.
 
 Four-player ordinary campaign completion is still open. In particular, exercise
-real interactive combat, dialogue policies and simultaneous voting, trade UI
-between different player pairs, quest reward flows, loot rotation, world-map/rest
-consent, companion recruitment and unclassified content scripts with all four
+longer interactive combat encounters, ordinary dialogue and simultaneous voting,
+trade UI between different player pairs, quest reward flows, loot rotation,
+world-map/rest consent, companion recruitment and unclassified content scripts with all four
 players. Check every peer's digest and rule counters across those boundaries.
 Run extended sessions and save/reconnect interruption cases on supported
 platforms before treating this branch as release-ready.
