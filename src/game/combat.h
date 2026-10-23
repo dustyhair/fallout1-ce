@@ -49,7 +49,7 @@ void apply_damage(Attack* attack, bool animated);
 void combat_display(Attack* attack);
 void combat_anim_begin();
 void combat_anim_finished();
-int combat_check_bad_shot(Object* attacker, Object* defender, int hitMode, bool aiming);
+int combat_check_bad_shot(Object* attacker, Object* defender, int hitMode, bool aiming, bool checkActionPoints = true);
 bool combat_to_hit(Object* target, int* accuracy);
 void combat_attack_this(Object* a1);
 int combat_select_hit_location(Object* target, int* location, int hitMode);

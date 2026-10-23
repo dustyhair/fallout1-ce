@@ -101,7 +101,7 @@ protocol has version **1**, with its own compatibility tag and configured count.
 
 ## Verification
 
-The enabled Linux build has **20 CTest gates**; the disabled configuration passes
+The enabled Linux build has **21 CTest gates**; the disabled configuration passes
 **8**. These include actual TLS admission, character roster exchange and gameplay
 streams, command attribution and replay, per-peer failure/recovery, spoofed and
 unpublished acknowledgements, bounded story completion, exact save roster
@@ -639,6 +639,15 @@ These checks compare ordinary actor positions, local inventory totals and
 combat turns. They do not claim full-state digest convergence, guest rule-probe
 coverage or completed campaign dialogue acceptance. Successful isolated profiles
 are removed by default; failures and `--keep-profiles` runs remain available.
+
+Targeted combat entry now ignores the AP remainder left in Exploration by the
+previous battle. Native turn entry allocates the initiating actor's AP before
+its deferred first shot. Range, ammunition, obstruction, dead-target and injury
+checks still run before entry; actual combat attacks retain their normal AP
+checks and costs. The new asset-free native guard gate executes the actual
+combat validation and obstruction functions across 13 cases, including zero AP,
+aimed costs and every retained guard. Restoring only the old AP condition makes
+the control fail. The enabled build passes all 21 CTest gates.
 
 ## Remaining acceptance
 

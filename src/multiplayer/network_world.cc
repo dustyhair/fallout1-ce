@@ -2272,7 +2272,10 @@ public:
         if (isValid(command.targetId) && (target == nullptr || target == actor
             || FID_TYPE(target->fid) != OBJ_TYPE_CRITTER || !critter_is_active(target)
             || target->elevation != actor->elevation
-            || combat_check_bad_shot(actor, target, command.hitMode, command.hitLocation != HIT_LOCATION_UNCALLED)
+            // Exploration AP can retain zero from a previous combat. Native
+            // turn entry allocates AP before executing the deferred first shot.
+            || combat_check_bad_shot(actor, target, command.hitMode,
+                   command.hitLocation != HIT_LOCATION_UNCALLED, false)
                 != COMBAT_BAD_SHOT_OK)) return CommandExecutionStatus::InvalidAction;
         pendingCombatStart = PendingCombatStart { *actorId, command };
         return CommandExecutionStatus::Applied;

@@ -4581,7 +4581,7 @@ int combat_select_hit_location(Object* critter, int* hit_location, int hit_mode)
 }
 
 // 0x423C2C
-int combat_check_bad_shot(Object* attacker, Object* defender, int hitMode, bool aiming)
+int combat_check_bad_shot(Object* attacker, Object* defender, int hitMode, bool aiming, bool checkActionPoints)
 {
     Object* weapon;
     int attack_type;
@@ -4604,7 +4604,7 @@ int combat_check_bad_shot(Object* attacker, Object* defender, int hitMode, bool 
         }
     }
 
-    if (item_w_mp_cost(attacker, hitMode, aiming) > attacker->data.critter.combat.ap) {
+    if (checkActionPoints && item_w_mp_cost(attacker, hitMode, aiming) > attacker->data.critter.combat.ap) {
         return COMBAT_BAD_SHOT_NOT_ENOUGH_AP;
     }
 
