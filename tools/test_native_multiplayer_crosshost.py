@@ -109,6 +109,7 @@ def main():
     remote_started = False
     tunnel = None
     relay = None
+    local_processes = {}
 
     def remote_python(code, *arguments, timeout=30):
         return subprocess.run(ssh + [args.remote, shlex.join(['python3', '-c', code, *map(str, arguments)])],
@@ -118,7 +119,20 @@ def main():
         nonlocal remote_started
         cwd = pathlib.Path(kwargs.get('cwd', '.'))
         if cwd != root / 'player-4':
-            return real_popen(command, *positional, **kwargs)
+            process = real_popen(command, *positional, **kwargs)
+            local_processes[cwd] = process
+            return process
+        # Authentication assigns the next free slot. Reserve the first two
+        # guest slots locally before the second host can authenticate as 4.
+        for local_guest in (2, 3):
+            directory = root / f'player-{local_guest}'
+            deadline = time.monotonic() + 25
+            while 'CHARACTERS READY' not in (directory / 'game.log').read_text(errors='replace'):
+                if local_processes[directory].poll() is not None:
+                    raise RuntimeError(f'local guest {local_guest} exited before authenticated admission')
+                if time.monotonic() >= deadline:
+                    raise RuntimeError(f'local guest {local_guest} timed out before authenticated admission')
+                time.sleep(0.1)
         remote_python(PREPARE, remote_profile, args.remote_binary, args.remote_data_root)
         remote_started = True
         command = [f'--agent-journal={remote_profile}/journal.jsonl'
