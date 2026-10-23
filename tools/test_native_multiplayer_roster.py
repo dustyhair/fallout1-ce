@@ -17,7 +17,7 @@ def data_path(data_root, name):
     return exact if exact.exists() else data_root / name.upper()
 
 
-def run_fixture(binary, data_root, players, port, travel, root, reconnect=False, combat=False, rest=False, story=False, trade=False, rewards=False, encounter=False, companions=False, dialogue=0, loot=False, roundtrip=False):
+def run_fixture(binary, data_root, players, port, travel, root, reconnect=False, combat=False, rest=False, story=False, trade=False, rewards=False, encounter=False, companions=False, dialogue=0, loot=False, roundtrip=False, extra_arguments=()):
     travel = travel or roundtrip
     real_item_script = os.environ.get('FALLOUT_NATIVE_ROSTER_REAL_ITEM_SCRIPT') == '1'
     processes = []
@@ -60,6 +60,7 @@ def run_fixture(binary, data_root, players, port, travel, root, reconnect=False,
                        '--server-args=-screen 0 640x480x24', './fallout-ce', endpoint,
                        f'--multiplayer-players={players}', '--multiplayer-smoke-test',
                        '--multiplayer-smoke-native-roster']
+            command.extend(extra_arguments)
             if travel:
                 command.append('--multiplayer-smoke-roster-travel')
             if roundtrip:

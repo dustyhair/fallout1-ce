@@ -94,6 +94,38 @@ bool rosterGameplayStarted = false;
 bool smokeNativeRoster = false;
 bool smokeNativeRosterTravel = false;
 bool smokeNativeRosterRoundTrip = false;
+unsigned smokeRosterWorldMapProposer = 0;
+bool smokeRosterWorldMapTakeover = false;
+struct RosterWorldMapSmokeState {
+    unsigned leg = 0;
+    unsigned approvals = 0;
+    unsigned approvalCount = 0;
+    unsigned arrivals = 0;
+    bool begun = false;
+    bool submitted = false;
+    bool routed = false;
+    bool landed = false;
+    bool reported = false;
+    bool completed = false;
+    bool failed = false;
+    bool baselineCaptured = false;
+    int originMap = -1;
+    int destinationMap = -1;
+    int targetX = -1;
+    int targetY = -1;
+    std::array<EntityId, 5> actorIds {};
+    std::array<std::uint64_t, 5> inventories {};
+    std::uint64_t expectedDigest = 0;
+    std::uint64_t expectedBoundary = 0;
+    EventSequence stableBoundary;
+    std::chrono::steady_clock::time_point stableAt {};
+    bool diagnosticReported = false;
+    bool disconnectRequested = false;
+    bool reconnected = false;
+    bool takeoverObserved = false;
+    std::chrono::steady_clock::time_point approveAt {};
+};
+RosterWorldMapSmokeState rosterWorldMapSmoke;
 bool smokeRosterSave = false;
 bool smokeRosterReconnect = false;
 bool smokeRosterCombat = false;
@@ -903,6 +935,35 @@ void presentGameChatMessage(const LobbyChatMessage& message, const char* directi
 void presentPendingGameChatMessages()
 {
     while (std::optional<LobbyChatMessage> message = lobby.takeChatMessage()) {
+        if (smokeRosterWorldMapProposer != 0) {
+            unsigned leg = 0;
+            int map = -1;
+            int x = -1;
+            int y = -1;
+            unsigned long long boundary = 0;
+            unsigned long long digest = 0;
+            if (message->playerId == kHostPlayerId
+                && std::sscanf(message->text.c_str(), "Roster world-map begin %u %d %d %d", &leg, &map, &x, &y) == 4
+                && leg == rosterWorldMapSmoke.leg + 1 && leg <= 2) {
+                rosterWorldMapSmoke = {};
+                rosterWorldMapSmoke.leg = leg;
+                rosterWorldMapSmoke.destinationMap = map;
+                rosterWorldMapSmoke.targetX = x;
+                rosterWorldMapSmoke.targetY = y;
+                rosterWorldMapSmoke.begun = true;
+            }
+            if (message->playerId == kHostPlayerId
+                && std::sscanf(message->text.c_str(), "Roster world-map checkpoint %u %llu %llu", &leg, &boundary, &digest) == 3
+                && leg == rosterWorldMapSmoke.leg) {
+                rosterWorldMapSmoke.expectedBoundary = boundary;
+                rosterWorldMapSmoke.expectedDigest = digest;
+            }
+            if (launchOptions.mode == NetworkLaunchMode::Host
+                && message->playerId.value >= 2 && message->playerId.value <= configuredPlayers
+                && std::sscanf(message->text.c_str(), "Roster world-map arrived %u %d", &leg, &map) == 2
+                && leg == rosterWorldMapSmoke.leg && map == rosterWorldMapSmoke.destinationMap)
+                rosterWorldMapSmoke.arrivals |= 1u << message->playerId.value;
+        }
         if (smokeTestEnabled && smokeScenario == SmokeScenario::WorldMapTravel) {
             if (launchOptions.mode == NetworkLaunchMode::Host && message->playerId == kGuestPlayerId
                 && (message->text == "World-map smoke native arrival complete"
@@ -1863,6 +1924,26 @@ void observeRosterRewardSmokeEvent(const PartyExperienceAwardedEvent& award)
 
 void observeRosterSmokeCommand(const GameCommand& command, const AuthoritativeCommandResult& outcome)
 {
+    if (smokeRosterWorldMapProposer != 0 && rosterWorldMapSmoke.begun) {
+        if (const auto* modal = std::get_if<SharedModalCommand>(&command.payload);
+            modal != nullptr && modal->kind == SharedModalKind::WorldMap && modal->open) {
+            auto& smoke = rosterWorldMapSmoke;
+            const unsigned id = command.playerId.value;
+            const bool valid = id >= 1 && id <= configuredPlayers
+                && outcome.result.status == CommandStatus::Accepted
+                && (smoke.approvals & (1u << id)) == 0;
+            if (!valid) smoke.failed = true;
+            else {
+                smoke.approvals |= 1u << id;
+                ++smoke.approvalCount;
+                if (networkWorldPhase() != (smoke.approvalCount == configuredPlayers
+                        ? SessionPhase::Transition : SessionPhase::Exploration)) smoke.failed = true;
+                if (smoke.approvalCount == 1 && id != smokeRosterWorldMapProposer) smoke.failed = true;
+            }
+            std::fprintf(stderr, "NATIVE_ROSTER_WORLDMAP_CONSENT leg=%u player=%u count=%u phase=%d valid=%d authenticated_command=1\n",
+                smoke.leg, id, smoke.approvalCount, static_cast<int>(networkWorldPhase()), valid && !smoke.failed);
+        }
+    }
     if (smokeRosterDialogueProposer != 0) {
         if (const auto* vote = std::get_if<DialogueVoteCommand>(&command.payload)) {
             auto& round = rosterDialogueRound(vote->revision);
@@ -3150,6 +3231,9 @@ bool networkRuntimeConfigure(int argc, char** argv)
     launchOptions = result.options;
     smokeTestEnabled = false;
     smokeNativeRoster = smokeNativeRosterTravel = smokeNativeRosterRoundTrip = false;
+    smokeRosterWorldMapProposer = 0;
+    smokeRosterWorldMapTakeover = false;
+    rosterWorldMapSmoke = {};
     smokeRosterSave = smokeRosterReconnect = smokeRosterCombat = smokeRosterRest = smokeRosterTrade = false;
     smokeRosterRewards = smokeRosterEncounter = smokeRosterCompanions = smokeRosterLoot = false;
     smokeRosterDialogueProposer = 0;
@@ -3205,6 +3289,12 @@ bool networkRuntimeConfigure(int argc, char** argv)
             smokeNativeRosterTravel = true;
         } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-roundtrip") == 0) {
             smokeNativeRosterTravel = smokeNativeRosterRoundTrip = true;
+        } else if (argv[index] != nullptr && std::strncmp(argv[index], "--multiplayer-smoke-roster-worldmap=", 36) == 0) {
+            const std::string player = std::string(argv[index]).substr(36);
+            if (player.size() != 1 || player[0] < '1' || player[0] > '4') return false;
+            smokeRosterWorldMapProposer = static_cast<unsigned>(player[0] - '0');
+        } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-worldmap-takeover") == 0) {
+            smokeRosterWorldMapTakeover = true;
         } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-save") == 0) {
             smokeRosterSave = true;
         } else if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-roster-reconnect") == 0) {
@@ -6882,6 +6972,188 @@ static bool runRosterEncounterSmokeHost()
     return true;
 }
 
+static bool tickRosterWorldMapSmoke(bool hostMayBegin)
+{
+    auto& smoke = rosterWorldMapSmoke;
+    const bool host = launchOptions.mode == NetworkLaunchMode::Host;
+    const PlayerId local = networkRuntimePresentedPlayerId();
+    const PlayerId proposer { smokeRosterWorldMapProposer };
+    const unsigned allPlayers = ((1u << (configuredPlayers + 1)) - 1u) & ~1u;
+    auto fail = [&](int line) {
+        std::fprintf(stderr, "NATIVE_ROSTER_WORLDMAP_FAIL line=%d player=%u leg=%u phase=%d map=%d approvals=%u arrivals=%u\n",
+            line, local.value, smoke.leg, static_cast<int>(networkWorldPhase()), map_data.field_34, smoke.approvals, smoke.arrivals);
+        return false;
+    };
+    if (smoke.failed) return fail(__LINE__);
+    if (smoke.completed) return true;
+    if (!host && (lobby.state() != NetworkLobbyState::Ready || lobby.recoveryInProgress())) return true;
+    if (!host && smoke.disconnectRequested && !smoke.reconnected) {
+        smoke.reconnected = true;
+        std::fprintf(stderr, "NATIVE_ROSTER_WORLDMAP_RECONNECT player=%u leg=%u credential=1 pinned_host=1 recovery=1\n",
+            local.value, smoke.leg);
+    }
+    if (host && hostMayBegin && (!smoke.begun || smoke.arrivals == allPlayers)) {
+        if (smoke.leg == 2) {
+            smoke.completed = true;
+            std::fprintf(stderr, "NATIVE_ROSTER_WORLDMAP_PASS players=%zu proposer=%u legs=2 every_replica_visited=1 partial_consent_held=1 native_travel=1 forced_destinations=1\n",
+                configuredPlayers, proposer.value);
+            return true;
+        }
+        const unsigned nextLeg = smoke.leg + 1;
+        const int origin = smoke.leg == 0 ? map_data.field_34 : smoke.originMap;
+        WorldMapState position;
+        worldmap_capture_state(position);
+        smoke = {};
+        smoke.leg = nextLeg;
+        smoke.originMap = origin;
+        smoke.destinationMap = nextLeg == 1 ? (origin == 12 ? 13 : 12) : origin;
+        smoke.targetX = position.x + (nextLeg == 1 ? 3 : -3);
+        smoke.targetY = position.y;
+        smoke.begun = true;
+        const std::string begin = "Roster world-map begin " + std::to_string(nextLeg) + " "
+            + std::to_string(smoke.destinationMap) + " " + std::to_string(smoke.targetX)
+            + " " + std::to_string(smoke.targetY);
+        if (!lobby.sendChatMessage(begin)) return fail(__LINE__);
+    }
+    if (!smoke.begun) return true;
+    if (!smoke.baselineCaptured) {
+        for (PlayerId id : networkWorldPlayerIds()) {
+            Object* actor = networkWorldPlayerActor(id);
+            if (actor == nullptr) return fail(__LINE__);
+            smoke.actorIds[id.value] = networkWorldFindEntity(actor).value_or(EntityId {});
+            if (!isValid(smoke.actorIds[id.value])) return fail(__LINE__);
+            smoke.inventories[id.value] = rosterInventoryFingerprint(actor);
+            if (smoke.inventories[id.value] == 0) return fail(__LINE__);
+        }
+        smoke.baselineCaptured = true;
+    }
+    if (!smoke.submitted && networkWorldPhase() == SessionPhase::Exploration) {
+        if (local == proposer) {
+            smoke.submitted = networkRuntimeRequestSharedModal(SharedModalKind::WorldMap, true);
+            if (!smoke.submitted) return fail(__LINE__);
+        } else if (networkWorldPendingWorldMapProposer() == proposer) {
+            if (smoke.approveAt == std::chrono::steady_clock::time_point {})
+                smoke.approveAt = std::chrono::steady_clock::now() + std::chrono::milliseconds(150 * local.value);
+            if (std::chrono::steady_clock::now() >= smoke.approveAt) {
+                smoke.submitted = networkRuntimeRequestSharedModal(SharedModalKind::WorldMap, true);
+                if (!smoke.submitted) return fail(__LINE__);
+            }
+        }
+    }
+    if (networkWorldWorldMapTravelApproved()) {
+        const auto controller = networkWorldCombatOwner(networkWorldWorldMapControllerActor());
+        if (!controller.has_value()
+            || (*controller != proposer && !(smokeRosterWorldMapTakeover && smoke.leg == 1 && *controller == kHostPlayerId))
+            || networkWorldLocalWorldMapController() != (local == *controller)) return fail(__LINE__);
+        if (local == proposer && !smoke.routed) {
+            smoke.routed = networkRuntimeSubmitLocalWorldMapRoute(smoke.targetX, smoke.targetY);
+            if (!smoke.routed) return fail(__LINE__);
+        }
+        if (smokeRosterWorldMapTakeover && smoke.leg == 1 && local == proposer && smoke.routed
+            && !smoke.disconnectRequested
+            && networkWorldSelectedWorldMapRoute() == std::make_pair(smoke.targetX, smoke.targetY)) {
+            smoke.disconnectRequested = lobby.disconnectForReconnect();
+            if (!smoke.disconnectRequested) return fail(__LINE__);
+            nextReconnectAttempt = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            std::fprintf(stderr, "NATIVE_ROSTER_WORLDMAP_DROP player=%u leg=1 route_accepted=1\n", local.value);
+            return true;
+        }
+        if (host && networkWorldSelectedWorldMapRoute().has_value() && !smoke.landed) {
+            if (smokeRosterWorldMapTakeover && smoke.leg == 1 && !smoke.takeoverObserved) {
+                if (lobby.peerConnected(proposer)) return true;
+                if (*controller != kHostPlayerId || lobby.state() != NetworkLobbyState::Ready
+                    || lobby.connectedPeerIds().size() != configuredPlayers - 2) return fail(__LINE__);
+                smoke.takeoverObserved = true;
+                std::fprintf(stderr, "NATIVE_ROSTER_WORLDMAP_TAKEOVER proposer=%u leg=1 host_ready=1 native_controller=1 healthy_peers=%zu\n",
+                    proposer.value, lobby.connectedPeerIds().size());
+            }
+            if (smoke.approvals != allPlayers || smoke.approvalCount != configuredPlayers) return fail(__LINE__);
+            const auto step = networkWorldAdvanceWorldMapTravel();
+            if (step.status != WorldMapTravelStepStatus::Moving && step.status != WorldMapTravelStepStatus::Arrived)
+                return fail(__LINE__);
+            if (step.x == smoke.targetX && step.y == smoke.targetY) {
+                smoke.landed = networkWorldFinishWorldMapTravel(WorldMapArrivalKind::City, 0, smoke.destinationMap);
+                if (!smoke.landed) return fail(__LINE__);
+                // Native map loading re-enables background critter/time ticks.
+                // Hold them again while all replicas measure this checkpoint.
+                scr_disable_critters();
+                // Flush the ordered arrival and activity events before taking
+                // the authority checkpoint used by every replica's proof.
+                return true;
+            }
+        }
+    }
+    if (smoke.submitted && !smoke.reported && networkWorldPhase() == SessionPhase::Exploration
+        && map_data.field_34 == smoke.destinationMap
+        && (host || (smoke.expectedDigest != 0 && lobby.lastAppliedEvent().value == smoke.expectedBoundary))) {
+        WorldMapState position;
+        worldmap_capture_state(position);
+        if (position.x != smoke.targetX || position.y != smoke.targetY) return fail(__LINE__);
+        WorldSnapshot snapshot;
+        const EventSequence boundary = host ? lobby.latestAuthoritativeEvent() : lobby.lastAppliedEvent();
+        if (host) {
+            if (smoke.stableAt == std::chrono::steady_clock::time_point {} || smoke.stableBoundary != boundary) {
+                smoke.stableBoundary = boundary;
+                smoke.stableAt = std::chrono::steady_clock::now();
+                return true;
+            }
+            // Native placement can trigger the ordinary local-facing sender
+            // on each process. Include those ordered events in the proof.
+            if (std::chrono::steady_clock::now() - smoke.stableAt < std::chrono::milliseconds(500)) return true;
+            for (PlayerId id : networkWorldPlayerIds())
+                if (id != kHostPlayerId && lobby.acknowledgedEvent(id).value < boundary.value) return true;
+        }
+        if (!networkWorldCaptureAuthoritativeState(boundary, snapshot))
+            return networkWorldLastSnapshotCaptureDiagnostic().failure == SnapshotCaptureFailure::BusyObject;
+        const auto digest = computeSnapshotDigest(snapshot);
+        if (!digest || snapshot.actors.size() != configuredPlayers || !networkWorldValidateNativeSaveIdentities()) return fail(__LINE__);
+        if (!host && digest.digest.overall != smoke.expectedDigest) {
+            if (!smoke.diagnosticReported) {
+                smoke.diagnosticReported = true;
+                std::fprintf(stderr, "NATIVE_ROSTER_WORLDMAP_WAIT player=%u boundary=%llu expected=%llu actual=%llu session=%llu actors=%llu critters=%llu doors=%llu scenery=%llu items=%llu globals=%llu mapvars=%llu timers=%llu worldmap=%llu time=%d\n",
+                    local.value, static_cast<unsigned long long>(boundary.value),
+                    static_cast<unsigned long long>(smoke.expectedDigest), static_cast<unsigned long long>(digest.digest.overall),
+                    static_cast<unsigned long long>(digest.digest.session), static_cast<unsigned long long>(digest.digest.actors),
+                    static_cast<unsigned long long>(digest.digest.critters), static_cast<unsigned long long>(digest.digest.doors),
+                    static_cast<unsigned long long>(digest.digest.scenery), static_cast<unsigned long long>(digest.digest.items),
+                    static_cast<unsigned long long>(digest.digest.globals), static_cast<unsigned long long>(digest.digest.mapVariables),
+                    static_cast<unsigned long long>(digest.digest.timedEvents), static_cast<unsigned long long>(digest.digest.worldMap), snapshot.gameTime);
+            }
+            return true;
+        }
+        for (PlayerId id : networkWorldPlayerIds()) {
+            Object* actor = networkWorldPlayerActor(id);
+            if (actor == nullptr || networkWorldFindEntity(actor) != smoke.actorIds[id.value]
+                || rosterInventoryFingerprint(actor) != smoke.inventories[id.value]) {
+                std::fprintf(stderr, "NATIVE_ROSTER_WORLDMAP_FAIL gate=carried_state leg=%u player=%u native_id=%d actor_id=%u/%u inventory=%llu/%llu\n",
+                    smoke.leg, id.value, actor != nullptr ? actor->id : -1, networkWorldFindEntity(actor).value_or(EntityId {}).value, smoke.actorIds[id.value].value,
+                    static_cast<unsigned long long>(rosterInventoryFingerprint(actor)),
+                    static_cast<unsigned long long>(smoke.inventories[id.value]));
+                return fail(__LINE__);
+            }
+        }
+        std::fprintf(stderr, "NATIVE_ROSTER_WORLDMAP_ARRIVAL player=%u leg=%u map=%d digest=%llu canonical_actor_ids_preserved=1 native_ids_valid=1 inventory_preserved=1 world_position=1\n",
+            local.value, smoke.leg, snapshot.mapId, static_cast<unsigned long long>(digest.digest.overall));
+        smoke.reported = true;
+        if (host) {
+            std::fprintf(stderr, "NATIVE_ROSTER_WORLDMAP_CHECKPOINT boundary=%llu session=%llu actors=%llu critters=%llu doors=%llu scenery=%llu items=%llu globals=%llu mapvars=%llu timers=%llu worldmap=%llu time=%d\n",
+                static_cast<unsigned long long>(boundary.value), static_cast<unsigned long long>(digest.digest.session),
+                static_cast<unsigned long long>(digest.digest.actors), static_cast<unsigned long long>(digest.digest.critters),
+                static_cast<unsigned long long>(digest.digest.doors), static_cast<unsigned long long>(digest.digest.scenery),
+                static_cast<unsigned long long>(digest.digest.items), static_cast<unsigned long long>(digest.digest.globals),
+                static_cast<unsigned long long>(digest.digest.mapVariables), static_cast<unsigned long long>(digest.digest.timedEvents),
+                static_cast<unsigned long long>(digest.digest.worldMap), snapshot.gameTime);
+            smoke.arrivals |= 1u << local.value;
+            if (!lobby.sendAuthoritativeState(snapshot)
+                || !lobby.sendChatMessage("Roster world-map checkpoint " + std::to_string(smoke.leg)
+                    + " " + std::to_string(boundary.value) + " " + std::to_string(digest.digest.overall))) return fail(__LINE__);
+        }
+        else if (!lobby.sendChatMessage("Roster world-map arrived " + std::to_string(smoke.leg)
+                     + " " + std::to_string(smoke.destinationMap))) return fail(__LINE__);
+    }
+    return !smoke.failed;
+}
+
 static bool runNativeRosterSmoke()
 {
     if (configuredPlayers < 3) {
@@ -6890,6 +7162,8 @@ static bool runNativeRosterSmoke()
     }
     if ((smokeRosterTrade || smokeRosterRewards || smokeRosterEncounter || smokeRosterCompanions || smokeRosterLoot || smokeRosterDialogueProposer != 0)
         && configuredPlayers != 4) return false;
+    if (smokeRosterWorldMapProposer > configuredPlayers) return false;
+    if (smokeRosterWorldMapTakeover && smokeRosterWorldMapProposer < 2) return false;
     std::optional<MultiplayerSaveSidecar> expectedSave;
     std::vector<std::pair<PlayerId, std::uint64_t>> expectedInventories;
     if (launchOptions.mode == NetworkLaunchMode::Host && smokeRosterSavedSlot >= 0) {
@@ -7033,6 +7307,8 @@ static bool runNativeRosterSmoke()
         }
         if (initialized && faceSent && smokeRosterTrade && launchOptions.mode == NetworkLaunchMode::Join
             && !tickRosterTradeSmoke(false)) break;
+        if (initialized && faceSent && smokeRosterWorldMapProposer != 0 && launchOptions.mode == NetworkLaunchMode::Join
+            && !tickRosterWorldMapSmoke(false)) break;
         if (initialized && faceSent && smokeRosterRewards && launchOptions.mode == NetworkLaunchMode::Join
             && !tickRosterRewardSmoke(false)) break;
         if (initialized && faceSent && smokeRosterCompanions && launchOptions.mode == NetworkLaunchMode::Join
@@ -7051,6 +7327,19 @@ static bool runNativeRosterSmoke()
                 || (std::find(rosterSmokeReconnectedPlayers.begin(), rosterSmokeReconnectedPlayers.end(), PlayerId { static_cast<std::uint32_t>(configuredPlayers) })
                         != rosterSmokeReconnectedPlayers.end()
                     && lobby.acknowledgedEvent(PlayerId { static_cast<std::uint32_t>(configuredPlayers) }).value >= lobby.latestAuthoritativeEvent().value);
+            if (everyPlayerFaced && recovered && smokeRosterWorldMapProposer != 0 && !rosterWorldMapSmoke.completed) {
+                if (!realtimeClockIsolated) {
+                    scr_disable_critters();
+                    realtimeClockIsolated = true;
+                }
+                if (!tickRosterWorldMapSmoke(true)) break;
+                if (!rosterWorldMapSmoke.completed) {
+                    get_input();
+                    object_animate();
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    continue;
+                }
+            }
             if (everyPlayerFaced && recovered && smokeRosterRest && !restStarted) {
                 // Hold only background critter ticking while consent arrives.
                 // The real RestCommand still executes native timed queues and

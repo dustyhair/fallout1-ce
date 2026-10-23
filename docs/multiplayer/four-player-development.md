@@ -167,6 +167,27 @@ Four-player real-STIMPACK, reconnect, rest and combat also pass together, using
 map 26→12→26 because that rest fixture starts on map 26. Replicas consume the
 final checkpoint; this does not prove each replica loads the intermediate map.
 
+The separate `test_native_multiplayer_roster_worldmap.py` driver checks actual
+native visits on every replica. Each leg collects authenticated world-map
+consent from every player, holds Exploration at every partial approval, and
+uses the chosen controller's route plus native travel steps. The fixture
+selects the arrival maps directly. Every process loads the destination and
+saved origin, preserves canonical actor identity and inventory, validates native
+IDs/script bindings, and matches the authority digest on both maps. Background
+critter/time ticking is held at the measurement barriers; native map entry and
+exit still run. Host-led four-player and guest-led three/four-player cases pass,
+including authenticated reconnect before departure. Optional `--takeover` drops
+the guest controller after route acceptance: the host remains Ready with the
+healthy peers, takes native control, and the guest reconnects across the map
+change. Native player-three and player-four drop cases pass. This does not
+exercise the world-map GUI or replace long ordinary travel acceptance.
+
+```sh
+python3 tools/test_native_multiplayer_roster_worldmap.py \
+  build-four-player/fallout-ce /path/to/isolated-fallout-data \
+  --players 4 --proposer 4 --takeover
+```
+
 Three- and four-player rest fixtures send actual approvals through every
 authenticated player stream. Every partial approval leaves the clock unchanged;
 unanimous approval runs the host's native ten-minute queue/rest advancement.
