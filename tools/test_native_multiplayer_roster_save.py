@@ -46,7 +46,9 @@ def inspect_native_roster_tree(blob, object_ids, script_ids):
     """
     # PID 30 is the stock 10mm AP ammo prototype. ITEM_TYPE_AMMO writes
     # updated flags plus ammo quantity, unlike a weapon's three-word record.
-    item_words = {4: 3, 8: 3, 21: 3, 29: 2, 30: 2, 40: 1, 41: 2, 79: 3, 211: 1}
+    # The ordinary dead-traveler encounter also carries a Spear (7) and
+    # Iguana-on-a-stick (81), using native weapon and ordinary item records.
+    item_words = {4: 3, 7: 3, 8: 3, 21: 3, 29: 2, 30: 2, 40: 1, 41: 2, 79: 3, 81: 1, 211: 1}
     reader = Reader(blob)
     records = []
 
@@ -166,7 +168,7 @@ def inspect_saved_slot(host_profile, players, expected_names=None, slot_number=1
     if len(set(remote_blobs)) != players - 1:
         raise RuntimeError('remote slots reused the same serialized native actor tree')
 
-    _, loot_count, reserved, _, _ = reader.unpack('>IHHII')
+    _, loot_count, reserved, next_caps, next_item = reader.unpack('>IHHII')
     loot_roster = reader.unpack(f'>{loot_count}I')
     if reserved != 0 or loot_roster != tuple(range(1, players + 1)):
         raise RuntimeError('saved loot roster differs from character roster')
@@ -191,6 +193,7 @@ def inspect_saved_slot(host_profile, players, expected_names=None, slot_number=1
     return {'path': path, 'bytes': data, 'generation': generation,
             'blob_digests': remote_blobs, 'build_digests': builds, 'native_records': native_records,
             'actor_ids': actor_ids, 'base_stats': base_stats,
+            'loot_cursors': {'caps': next_caps, 'items': next_item},
             'token_digests': [hashlib.sha256(token).hexdigest() for token in tokens]}
 
 

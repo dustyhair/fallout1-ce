@@ -111,7 +111,7 @@ def restart(session, port):
             if path.exists():
                 path.rename(directory / ('saved-' + name))
         endpoint = f'--multiplayer-host={port}' if player == 1 else f'--multiplayer-join=127.0.0.1:{port}'
-        command = ['timeout', '--kill-after=5s', '180s', 'xvfb-run', '-a', '--server-args=-screen 0 640x480x24',
+        command = ['timeout', '--kill-after=5s', f'{getattr(session, "process_timeout_seconds", 180)}s', 'xvfb-run', '-a', '--server-args=-screen 0 640x480x24',
                    'sh', '-c', 'printf %s "$DISPLAY" > display; printf %s "$XAUTHORITY" > xauthority; exec "$@"',
                    'sh', './fallout-ce', endpoint, '--multiplayer-players=4',
                    f'--agent-command-file={directory}/commands', f'--agent-journal={directory}/journal.jsonl']
@@ -159,7 +159,7 @@ def native_save(session, slot_number=1):
     return saved, baseline
 
 
-def resume(session):
+def resume(session, slot_number=1):
     for _ in range(4):
         for player in session.processes:
             session.input(player, 'key space')
@@ -167,6 +167,8 @@ def resume(session):
     session.input(1, 'key l')
     time.sleep(0.5)
     session.input(1, 'key home')
+    for _ in range(slot_number - 1):
+        session.input(1, 'key down')
     session.input(1, 'key enter')
     for player in range(2, 5):
         session.input(player, 'key n')

@@ -14,8 +14,13 @@ bounded `CapsDistributedEvent` records the conserved total and the
 player/actor-keyed shares; an immediate authoritative checkpoint applies all
 inventory mutations together on replicas.
 
-Both cursors are stored in the version 4 multiplayer sidecar. Roster order is
+Both cursors are stored in the version 8 multiplayer sidecar. Roster order is
 strictly increasing `PlayerId`, independent of connection or registration
 order. Headless tests cover two- and three-player splits, eligible-player
 filtering, cursor restoration, malformed rosters, and currency-conservation
 checks on the wire.
+
+An ordinary four-player dead-traveler encounter also verifies native corpse
+rotation and a 30-cap split of 8/8/7/7. All four inventories, both saved cursors,
+and the emptied corpse survive a fresh native load. See the
+[October 23 native playthrough](four-player-development.md#ordinary-native-ui-acceptance-october-23).

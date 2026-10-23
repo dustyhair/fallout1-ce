@@ -679,11 +679,54 @@ one round on the deferred shot. All four peers report the remaining 1 AP. A
 small pixel retry stops on the first real result, combat entry or ammo change;
 the runner never changes AP, NPC state or RNG.
 
-A bounded ordinary exploration run also witnessed all 20 installed entrance
-rats dead through real starting weapons, reloads, native AI and public movement,
-with all four humans alive. Its final native combat round remained active when
-the controller stopped. Full cave clearance and positive ordinary Pip-Boy rest
-consent remain open; the cave-entry cannot-rest dialog was verified.
+A subsequent ordinary playthrough selects four real Max Stone presets and
+clears all 20 installed entrance rats through starting pistols, normal reloads,
+native AI and public movement. All four players survive. Unlike the earlier
+bounded cave run, this continuation advances the remaining human turns and
+observes natural combat exit after the final rat. A native save after nine kills
+passes independent disk inspection and a fresh four-process load with identical
+names, human HP/AP/placements and complete local inventories. Further native
+saves after eighteen kills and full clearance also pass inspection.
+
+After clearance, all four native `Z` Pip-Boys open the alarm page. A ten-minute
+proposal stays pending before the fourth approval; completing the native choices
+advances every visible clock from 07:38 to 07:48 with unchanged human state and
+inventories. Selecting Rest until healed through each native alarm page then
+heals HP from `20,35,43,43` to `43,43,43,43`, advances the calendar by a day, and
+preserves inventories, placements and AP. Rest requests wait until the host
+leaves Pip-Boy before execution. An idle screensaver consumes its wake-up input;
+wake it before selecting an alarm option.
+
+The save driver helpers now respect the session's requested process timeout on
+restart and accept a native slot number in `resume(session, slot_number)`, so a
+long playthrough can resume a later checkpoint without changing game state.
+
+The cleared, healed native slot five passes another fresh four-process load with
+matching HP/AP/placements and inventories. Its loaded cave still opens the
+normal rest alarm, confirming the clearance survives loading. The party then
+walks to the real cave exit, gathers within the normal four-hex limit, and all
+four approve the guest's native world-map proposal. Travel uses the normal map
+UI and native encounter rolls. A dead-traveler encounter loads `DESERT1.MAP` on
+every peer; all six installed mantises die in ordinary combat, native victory
+awards 420 XP, and all players survive at HP `43,36,43,41`.
+
+Player 4 opens the populated traveler's real corpse window and uses Take All.
+The ordinary corpse-loot policy awards the Spear to player 1, a loaded pistol
+to player 2, the 24-round JHP clip to player 3, and food to player 4. The 30 caps
+split `8,8,7,7`. Reopening and taking again changes no inventory. Independent
+inspection of native slot six checks the saved remote item records and loot
+cursors `caps=2, items=0`. A fresh four-process load preserves every human's
+HP/AP/placements and inventories; all six mantises remain dead, and another
+Take All from the traveler duplicates nothing. The inspector explicitly decodes
+the newly encountered Spear and Iguana-on-a-stick records; unknown prototypes
+remain errors. Its six existing inspection regressions pass.
+
+The current playthrough checkpoint is kept outside scratch at workspace-relative
+`runtimes/Fallout-CE-Four-Player-Playthrough/DATA/SAVEGAME/SLOT06`. Slots four and
+five retain the cleared cave before and after healing. The adjacent `README.txt`
+explains how to resume. Temporary profiles, controllers and screenshots are
+removed; these native progress saves are retained. Shady Sands has not been
+reached yet, and full ordinary campaign completion remains open.
 
 ## Remaining acceptance
 
@@ -692,12 +735,12 @@ native ID reconciliation. Three- and four-player travel followed by disk save/lo
 now passes without widening transient-helper exceptions or disabling strict
 script/identity checks.
 
-Four-player ordinary campaign completion is still open. In particular, exercise
-clean native exit, saving and rest after longer combat encounters, ordinary
-dialogue and simultaneous voting, quest reward flows, loot rotation,
-world-map/rest consent, companion recruitment and unclassified content scripts
-with all four players. Check every peer's digest and rule counters across those
-boundaries.
+Four-player ordinary campaign completion is still open. Continue from the
+cleared first wasteland encounter into town dialogue and simultaneous voting,
+quest reward flows, further loot rotation, companion recruitment and unclassified
+content scripts with all four players. Exercise further rest and interrupted
+save/reconnect cases beyond this entrance session. Check every peer's digest and
+rule counters across those boundaries.
 Run extended sessions and save/reconnect interruption cases on supported
 platforms before treating this branch as release-ready.
 
