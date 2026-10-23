@@ -179,6 +179,9 @@ public:
     bool queueRecovery(EventSequence lastApplied);
     bool queueRecovery(PlayerId playerId, EventSequence lastApplied);
     EventSequence lastAppliedEvent() const;
+    std::size_t queuedPeerEventCount() const;
+    std::size_t queuedAuthoritativeStateCount() const;
+    std::size_t queuedRecoverySnapshotCount() const;
     EventSequence acknowledgedEvent(PlayerId playerId) const;
     void poll();
     bool disconnectForReconnect();

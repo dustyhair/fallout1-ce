@@ -44,7 +44,7 @@ def inspect_native_roster_tree(blob, object_ids, script_ids):
     prototypes, whose update records contain the listed extra 32-bit words.
     Fail on a new prototype until its native record is explicitly covered.
     """
-    item_words = {4: 3, 8: 3, 29: 2, 40: 1, 41: 2, 79: 3, 211: 1}
+    item_words = {4: 3, 8: 3, 21: 3, 29: 2, 40: 1, 41: 2, 79: 3, 211: 1}
     reader = Reader(blob)
     records = []
 
@@ -78,7 +78,8 @@ def inspect_native_roster_tree(blob, object_ids, script_ids):
             words = item_words[pid]
         data = reader.unpack(f'>{words}i')
         records.append({'id': object_id, 'pid': pid, 'sid': sid, 'flags': flags,
-                        'depth': depth, 'quantity': quantity, 'data': data})
+                        'depth': depth, 'quantity': quantity, 'data': data,
+                        'tile': tile, 'elevation': elevation, 'rotation': rotation})
         for _ in range(entries):
             child_quantity, = reader.unpack('>i')
             if child_quantity <= 0:
@@ -91,7 +92,7 @@ def inspect_native_roster_tree(blob, object_ids, script_ids):
     return records
 
 
-def inspect_saved_slot(host_profile, players):
+def inspect_saved_slot(host_profile, players, expected_names=None):
     candidates = [path for path in host_profile.rglob('*')
                   if path.name.upper() == 'MULTI.DAT' and path.parent.name.upper() == 'SLOT01']
     if len(candidates) != 1:
@@ -136,7 +137,8 @@ def inspect_saved_slot(host_profile, players):
         build_extension = reader.take(44)  # Healing uses, Sneak, addictions, progression, selected hand.
         if player_id != expected_id or actor_id == 0 or reserved8 != 0 or reserved16 != 0:
             raise RuntimeError('saved player IDs or record headers differ from the canonical roster')
-        if name != f'Roster Player {expected_id}':
+        expected_name = expected_names[expected_id] if expected_names is not None else f'Roster Player {expected_id}'
+        if name != expected_name:
             raise RuntimeError(f'wrong character assigned to saved slot {expected_id}: {name}')
         builds.append(hashlib.sha256(base_build + build_extension).hexdigest())
         actor_ids[player_id] = actor_id
@@ -182,7 +184,9 @@ def inspect_saved_slot(host_profile, players):
     if reader.offset != len(payload):
         raise RuntimeError('native sidecar has unexplained trailing data')
     return {'path': path, 'bytes': data, 'generation': generation,
-            'blob_digests': remote_blobs, 'build_digests': builds, 'native_records': native_records}
+            'blob_digests': remote_blobs, 'build_digests': builds, 'native_records': native_records,
+            'actor_ids': actor_ids,
+            'token_digests': [hashlib.sha256(token).hexdigest() for token in tokens]}
 
 
 def find_native_item_script_record(data, script_id, object_id):

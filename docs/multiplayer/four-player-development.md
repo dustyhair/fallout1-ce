@@ -124,6 +124,25 @@ next event independently. Both cases pass five repeated runs. This covers real
 socket backpressure and targeted recovery; it does not simulate native map
 loading or a guest that keeps polling while its game stops applying events.
 
+Ordinary four-player input runs also let player three or four watch the full
+intro while the other three enter and move. After roughly 111 seconds, the
+late guest applies its queued checkpoint, preserves its actor identities,
+session, reconnect credential and certificate pin, and resumes native mouse
+movement. The player-three run also checks native HP/AP, unchanged starting
+inventories and distinct inventory entity IDs. Guest scripts, attacks and RNG
+stay zero during live simulation after entry; these counters exclude movie
+playback and initial native map loading. The opt-in journal probe records
+queue counts and credential-continuity booleans, without exposing credentials.
+
+A separate ordinary early-combat check found a startup readiness gap that is
+not yet fixed: player three's first sixty-second turn expired while that
+connected player's intro was still running, about 47 seconds before native
+world entry. No HP loss occurred in that run, and native catch-up later
+succeeded. The host currently starts simulation before every player has
+applied the initial checkpoint. The proposed fix must hold initial host
+simulation while continuing authenticated checkpoint, ACK and recovery
+traffic; it must preserve normal later reconnect behavior.
+
 The registered map-exit conservation probe compiles the actual native world
 bridge against the current game objects. Rejected three- and four-player
 transitions preserve actor bytes, queue records and native registry/context
@@ -371,7 +390,8 @@ player IDs rather than assuming concurrent admissions preserve launch order.
 At 640×480, player 3 starts a trade with player 4 through the public command;
 both enter real `O` offer prompts using typed text and confirm with `C`.
 Partial starting stimpak stacks transfer only after both confirmations,
-conserve all eight items, and leave players 1 and 2 unchanged. A full 64-character
+conserve the participants' eight items and the full roster's sixteen, and leave
+players 1 and 2 unchanged. A full 64-character
 message entered through player 4's native chat prompt reaches all four journals.
 Mouse clicks also move each of the four actors, with matching replicated tiles.
 
@@ -381,6 +401,7 @@ GNW string prompts now fit the screen and scroll the visible input tail while
 preserving their full input limits. The actual-function regression covers
 64/94-character input, backspace, cancellation, clipped drawing, narrow screens,
 and clean failure below the button layout's minimum width.
+The same ten native controls pass with AddressSanitizer and UBSan enabled.
 
 Optional `--combat` equips the four real starting pistols through public
 commands and uses player 4's native `A` key to start combat. Each player fires
@@ -388,6 +409,21 @@ at an installed cave rat, spends one real round and five AP, then advances the
 native turn with Space. All four journals agree on the resulting turn owner,
 revision, and human HP/AP. This is a bounded native round without helper setup;
 it does not claim encounter victory or completed campaign combat acceptance.
+`--combat-start targeted` instead clicks player 4's real weapon HUD and an
+installed rat, verifies that deferred initial shot consumes player 4's ammo,
+then completes the other three attacks and all four native end-turn inputs.
+
+`tools/test_native_multiplayer_interactive_save.py BINARY CLEAN_DATA_ROOT`
+adds ordinary save/resume acceptance. After the real trade and mouse movement,
+the host opens Escape, Save, selects slot one and types its description. The
+driver independently checks the published native remote actors against the
+journals, then restarts all four isolated processes. The host's main-menu Load
+Game and the guests' New Game, Take Character and lobby paths resume the saved
+canonical actors, HP/AP, placements and all four local inventories. Item network
+IDs rebuild during native loading, so the comparison retains prototype, quantity,
+equipment, ammo and canonical holder state. Published actor/build/token metadata
+stays byte-identical; new-session credentials use the normal replacement-slot
+policy. This checks journal-visible player state and saved native records.
 
 These checks compare ordinary actor positions, local inventory totals and
 combat turns. They do not claim full-state digest convergence, guest rule-probe

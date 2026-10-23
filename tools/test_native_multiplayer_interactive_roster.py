@@ -163,7 +163,7 @@ class NativeSession:
         expected[3] += 1
         expected[4] -= 1
         self.wait(lambda: all(self.inventory_total(player, 40) == expected[player] for player in expected), 'real starting stimpak conservation')
-        print('NATIVE_INTERACTIVE_TRADE_PASS first=3 second=4 actual_prompt_input=1 partial_stacks=1 confirmations=2 observers_unchanged=1 stimpaks_conserved=8', flush=True)
+        print(f'NATIVE_INTERACTIVE_TRADE_PASS first=3 second=4 actual_prompt_input=1 partial_stacks=1 confirmations=2 observers_unchanged=1 participant_stimpaks_conserved={before[3] + before[4]} roster_stimpaks_conserved={sum(before.values())}', flush=True)
 
     def chat(self):
         process = self.process_for_id(4)
@@ -201,7 +201,7 @@ class NativeSession:
                       f'player {player_id} mouse movement replication')
         print('NATIVE_INTERACTIVE_MOVEMENT_PASS players=4 actual_mouse_input=1 replicated_positions=1', flush=True)
 
-    def combat(self):
+    def combat(self, start_mode='key'):
         weapons = {}
         for player_id in range(1, 5):
             process = self.process_for_id(player_id)
@@ -219,8 +219,26 @@ class NativeSession:
             self.input(self.process_for_id(player_id), 'key a')
             self.wait(lambda: all(self.state(peer)['phase'] == 'combat' for peer in self.processes), 'ordinary A-key combat start')
 
-        start(4)
         attacked, ended = set(), set()
+        if start_mode == 'targeted':
+            process = self.process_for_id(4)
+            target = min((critter for critter in self.state(process)['visible_critters']
+                          if critter['hp'] > 0 and critter['distance'] <= 25
+                          and 0 < critter['screen_x'] < 640 and 0 < critter['screen_y'] < 375),
+                         key=lambda critter: critter['distance'])
+            before_ammo = ammo(4)
+            self.input(process, 'click 300 430')
+            time.sleep(0.2)
+            self.input(process, f"click {target['screen_x']} {target['screen_y']}")
+            self.wait(lambda: all(self.state(peer)['phase'] == 'combat' for peer in self.processes),
+                      'ordinary targeted HUD combat start')
+            self.wait(lambda: ammo(4) != before_ammo, 'deferred native player-4 initial shot')
+            if ammo(4) != before_ammo - 1:
+                raise RuntimeError('targeted native start spent the wrong player-4 ammo count')
+            attacked.add(4)
+            print(f'NATIVE_INTERACTIVE_COMBAT_SHOT player=4 target={target["entity_id"]} ammo_cost=1 deferred_native_start=1', flush=True)
+        else:
+            start(4)
         deadline = time.monotonic() + 80
         while time.monotonic() < deadline and ended != {1, 2, 3, 4}:
             authority = self.state(1)
@@ -266,7 +284,7 @@ class NativeSession:
                     tuple((actor['player_id'], actor['hp'], actor['ap']) for actor in state['players']))
         self.wait(lambda: len({turn_state(peer) for peer in self.processes}) == 1,
                   'final native combat turn/HP/AP replication')
-        print('NATIVE_INTERACTIVE_COMBAT_PASS players=4 native_a_key_start=1 actual_starting_pistols=1 authenticated_attacks=4 native_space_end_turns=4 replicated_turn_hp_ap=1 helper_setup=0 bounded_round=1', flush=True)
+        print(f'NATIVE_INTERACTIVE_COMBAT_PASS players=4 native_a_key_start={int(start_mode == "key")} native_targeted_hud_start={int(start_mode == "targeted")} actual_starting_pistols=1 authenticated_attacks=4 native_space_end_turns=4 replicated_turn_hp_ap=1 helper_setup=0 bounded_round=1', flush=True)
 
     def close(self):
         for process in self.processes.values():
@@ -288,9 +306,12 @@ def main():
     parser.add_argument('--chat', action='store_true')
     parser.add_argument('--movement', action='store_true')
     parser.add_argument('--combat', action='store_true', help='Run a bounded ordinary native combat round using starting pistols, public commands and native A/Space input.')
+    parser.add_argument('--combat-start', choices=('key', 'targeted'), default='key', help='Start ordinary combat with A or player 4\'s native weapon HUD and target mouse click.')
     parser.add_argument('--hold', type=int, default=0, help='Leave the isolated ordinary session open for bounded investigation after entry.')
     parser.add_argument('--keep-profiles', action='store_true')
     args = parser.parse_args()
+    if args.combat_start != 'key' and not args.combat:
+        parser.error('--combat-start requires --combat')
     root = pathlib.Path(tempfile.mkdtemp(prefix='fallout-interactive-roster-', dir='/var/tmp'))
     print(f'NATIVE_INTERACTIVE_ROSTER_START root={root}', flush=True)
     session = NativeSession(args.binary.resolve(), args.data_root.resolve(), args.port, root)
@@ -306,7 +327,7 @@ def main():
         if args.movement:
             session.movement()
         if args.combat:
-            session.combat()
+            session.combat(args.combat_start)
         print('NATIVE_INTERACTIVE_ROSTER_PASS ' + json.dumps({'players': 4, 'trade': args.trade, 'chat': args.chat, 'movement': args.movement, 'combat': args.combat}), flush=True)
         if args.hold:
             time.sleep(min(args.hold, 120))

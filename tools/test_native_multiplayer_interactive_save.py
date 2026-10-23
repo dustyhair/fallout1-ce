@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Save and resume four ordinary native sessions through the real menus."""
+
+import argparse
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import time
+
+from test_native_multiplayer_interactive_roster import NativeSession
+from test_native_multiplayer_roster_save import inspect_saved_slot
+
+
+def snapshot(session):
+    authority = session.state(1)
+    fields = ('player_id', 'entity_id', 'name', 'tile', 'elevation', 'rotation', 'hp', 'ap', 'poison', 'radiation')
+    actors = tuple(tuple(actor[field] for field in fields) for actor in authority['players'])
+    inventories = {}
+    # Inventory network IDs are rebuilt when loading the native map. Compare
+    # complete item state and canonical ownership instead of session IDs.
+    item_fields = ('holder_id', 'pid', 'quantity', 'equipped', 'left_hand', 'right_hand', 'armor', 'ammo')
+    for player_id in range(1, 5):
+        state = session.state(session.process_for_id(player_id))
+        inventories[player_id] = tuple(sorted(tuple(item[field] for field in item_fields) for item in state['local_inventory']))
+    # Native loading changes the extension to .SAV for the same map.
+    return {'map': pathlib.Path(authority['map']).stem.upper(), 'actors': actors, 'inventories': inventories}
+
+
+def converged(session):
+    states = [session.state(player) for player in session.processes]
+    if any(state is None for state in states):
+        return False
+    fields = ('player_id', 'entity_id', 'tile', 'elevation', 'rotation', 'hp', 'ap', 'poison', 'radiation')
+    actors = [tuple(tuple(actor[field] for field in fields) for actor in state['players']) for state in states]
+    return (len(set(actors)) == 1 and all(state['connected'] and state['phase'] == 'exploration' for state in states)
+            and {state['local_player_id'] for state in states} == {1, 2, 3, 4})
+
+
+def restart(session, port):
+    session.close()
+    session.processes.clear()
+    session.port = port
+    session.command_ids = {player: 0 for player in range(1, 5)}
+    env = dict(os.environ, SDL_AUDIODRIVER='dummy', SDL_RENDER_DRIVER='software')
+    for player in range(1, 5):
+        directory = session.directory(player)
+        for name in ('game.log', 'journal.jsonl', 'commands'):
+            path = directory / name
+            if path.exists():
+                path.rename(directory / ('saved-' + name))
+        endpoint = f'--multiplayer-host={port}' if player == 1 else f'--multiplayer-join=127.0.0.1:{port}'
+        command = ['timeout', '--kill-after=5s', '180s', 'xvfb-run', '-a', '--server-args=-screen 0 640x480x24',
+                   'sh', '-c', 'printf %s "$DISPLAY" > display; printf %s "$XAUTHORITY" > xauthority; exec "$@"',
+                   'sh', './fallout-ce', endpoint, '--multiplayer-players=4',
+                   f'--agent-command-file={directory}/commands', f'--agent-journal={directory}/journal.jsonl']
+        with (directory / 'game.log').open('w') as output:
+            session.processes[player] = subprocess.Popen(command, cwd=directory, env=env,
+                stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+        if player == 1:
+            session.wait(lambda: 'WAITING ON PORT' in session.log(1), 'fresh native host listener')
+    session.wait(lambda: all(any(event.get('status') == 'ready' for event in session.events(player))
+                            for player in session.processes), 'fresh agent readiness')
+
+
+def native_save(session):
+    directory = session.directory(1)
+    # Use the ordinary options menu. Agent input supports printable/native
+    # navigation keys, avoiding X11 focus dependence for an F4 shortcut.
+    session.input(1, 'key escape')
+    time.sleep(0.3)
+    session.input(1, 'key s')
+    time.sleep(0.5)
+    session.input(1, 'key home')
+    session.input(1, 'key enter')
+    time.sleep(0.3)
+    session.input(1, 'text Ordinary four-player save')
+    session.input(1, 'key enter')
+    slot = directory / 'DATA/SAVEGAME/SLOT01'
+    session.wait(lambda: (slot / 'MULTI.DAT').is_file() and (slot / 'SAVE.DAT').is_file()
+                 and not (slot / 'SAVE.RBK').exists(), 'actual native save-menu publication', timeout=30)
+    session.wait(lambda: converged(session), 'post-save canonical actor convergence')
+    time.sleep(0.4)
+    baseline = snapshot(session)
+    names = {actor['player_id']: actor['name'] for actor in session.state(1)['players']}
+    saved = inspect_saved_slot(directory, 4, names)
+    if saved['actor_ids'] != {actor['player_id']: actor['entity_id'] for actor in session.state(1)['players']}:
+        raise RuntimeError('saved sidecar actor identities differ from the ordinary native roster')
+    for player_id, records in saved['native_records'].items():
+        disk = records[0]
+        actor = next(actor for actor in session.state(1)['players'] if actor['player_id'] == player_id)
+        if (disk['tile'], disk['elevation'], disk['rotation'], disk['data'][8], disk['data'][3], disk['data'][10], disk['data'][9]) != (
+                actor['tile'], actor['elevation'], actor['rotation'], actor['hp'], actor['ap'], actor['poison'], actor['radiation']):
+            raise RuntimeError(f'player {player_id} journal state differs from the saved native actor')
+    print('NATIVE_INTERACTIVE_SAVE_PASS players=4 actual_options_save_menu=1 native_slot=1 independent_disk=1 remote_native_hp_ap_placements=1', flush=True)
+    return saved, baseline
+
+
+def resume(session):
+    for _ in range(4):
+        for player in session.processes:
+            session.input(player, 'key space')
+        time.sleep(0.3)
+    session.input(1, 'key l')
+    time.sleep(0.5)
+    session.input(1, 'key home')
+    session.input(1, 'key enter')
+    for player in range(2, 5):
+        session.input(player, 'key n')
+    time.sleep(0.5)
+    for player in range(2, 5):
+        session.input(player, 'key t')
+    for _ in range(30):
+        pending = [player for player in session.processes if session.state(player) is None]
+        if not pending:
+            break
+        for player in pending:
+            session.input(player, 'key space')
+        time.sleep(0.5)
+    session.wait(lambda: converged(session), 'ordinary host Load Game and guest character-lobby resume')
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('binary', type=pathlib.Path)
+    parser.add_argument('data_root', type=pathlib.Path)
+    parser.add_argument('--port', type=int, default=28500)
+    parser.add_argument('--keep-profiles', action='store_true')
+    args = parser.parse_args()
+    if not 1024 <= args.port <= 65534:
+        parser.error('port must leave room for two session ports between 1024 and 65535')
+    root = pathlib.Path(tempfile.mkdtemp(prefix='fallout-interactive-save-', dir='/var/tmp'))
+    print(f'NATIVE_INTERACTIVE_SAVE_START root={root}', flush=True)
+    session = NativeSession(args.binary.resolve(), args.data_root.resolve(), args.port, root)
+    success = False
+    try:
+        session.start()
+        session.enter_campaign()
+        session.verify_entry()
+        session.trade()
+        session.movement()
+        saved, baseline = native_save(session)
+        restart(session, args.port + 1)
+        resume(session)
+        restored = snapshot(session)
+        if restored != baseline:
+            raise RuntimeError('ordinary native save/resume changed journal-visible player state:\n'
+                               + json.dumps({'saved': baseline, 'loaded': restored}, sort_keys=True))
+        names = {actor['player_id']: actor['name'] for actor in session.state(1)['players']}
+        if inspect_saved_slot(session.directory(1), 4, names) != saved:
+            raise RuntimeError('ordinary resume modified native saved actor/build/token identities or published sidecar')
+        print('NATIVE_INTERACTIVE_SAVE_RESUME_PASS players=4 actual_new_game=1 native_save_ui=1 host_load_menu=1 '
+              'guest_character_lobby=1 canonical_actor_ids=1 local_inventories=4 hp_ap_placements=1 '
+              'published_sidecar_unchanged=1 full_world_digest=0', flush=True)
+        success = True
+    finally:
+        session.close()
+        if success and not args.keep_profiles:
+            shutil.rmtree(root)
+            print('NATIVE_INTERACTIVE_SAVE_PROFILES_REMOVED', flush=True)
+
+
+if __name__ == '__main__':
+    main()

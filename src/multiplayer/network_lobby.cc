@@ -1401,6 +1401,10 @@ EventSequence NetworkLobby::acknowledgedEvent(PlayerId playerId) const
     return found != _acknowledgedEvents.end() ? found->second : EventSequence {};
 }
 
+std::size_t NetworkLobby::queuedPeerEventCount() const { return _peerEvents.size(); }
+std::size_t NetworkLobby::queuedAuthoritativeStateCount() const { return _authoritativeStates.size(); }
+std::size_t NetworkLobby::queuedRecoverySnapshotCount() const { return _peerSnapshots.size(); }
+
 CharacterLobbyError NetworkLobby::submitLocalSheet(const CharacterCreationSheet& sheet)
 {
     CharacterLobbyError error = validateCharacterSheet(sheet);

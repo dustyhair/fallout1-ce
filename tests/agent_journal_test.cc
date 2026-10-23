@@ -40,6 +40,7 @@ int main(int argc, char** argv)
     state.map = "VAULT13.MAP";
     state.phase = "exploration";
     state.connected = true;
+    state.lootWindowOpen = true;
     state.combatTurnRevision = 17;
     state.combatOwnerPlayerId = 2;
     state.host.playerId = 1;
@@ -115,9 +116,10 @@ int main(int argc, char** argv)
         lines.push_back(std::move(line));
     }
     passed = expect(lines.size() > 4
+            && lines[4].find("\"loot_window_open\":true") != std::string::npos
             && lines[4].find("\"combat_turn_revision\":17") != std::string::npos
             && lines[4].find("\"combat_owner_player_id\":2") != std::string::npos,
-        "journal reports authoritative turn owner and revision") && passed;
+        "journal reports native loot UI and authoritative turn owner/revision") && passed;
     passed = expect(lines.size() == 9, "journal suppresses duplicate world states") && passed;
     passed = expect(lines.size() > 1
             && lines[1].find("Vault \\\"door\\\"\\nopened") != std::string::npos,

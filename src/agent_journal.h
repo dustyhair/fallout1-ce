@@ -72,6 +72,7 @@ struct AgentJournalWorldState {
     std::string phase;
     bool connected = false;
     bool combat = false;
+    bool lootWindowOpen = false;
     std::uint64_t combatTurnRevision = 0;
     std::uint32_t combatOwnerPlayerId = 0; // Zero denotes an AI turn or no turn.
     int pendingRestMinutes = 0;

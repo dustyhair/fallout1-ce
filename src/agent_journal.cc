@@ -291,6 +291,7 @@ void agentJournalWriteWorldState(const AgentJournalWorldState& state)
            << ",\"phase\":" << jsonString(state.phase.c_str())
            << ",\"connected\":" << booleanValue(state.connected)
            << ",\"combat\":" << booleanValue(state.combat)
+           << ",\"loot_window_open\":" << booleanValue(state.lootWindowOpen)
            << ",\"combat_turn_revision\":" << state.combatTurnRevision
            << ",\"combat_owner_player_id\":" << state.combatOwnerPlayerId
            << ",\"pending_rest\":";

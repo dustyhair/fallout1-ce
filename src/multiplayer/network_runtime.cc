@@ -393,6 +393,15 @@ bool smokeSavedSlot = false;
 int smokePeerInventoryActions = 0;
 int smokeCombatSneakPeerEvents = 0;
 bool replicaWorldReady = false;
+struct AgentStartupProbeState {
+    std::chrono::steady_clock::time_point nextReport;
+    SessionId credentialSession;
+    std::optional<ReconnectToken> credential;
+    std::optional<TransportPeerIdentity> pin;
+    EngineExecutionProbeCounts liveCounts;
+    bool liveProbeActive = false;
+};
+AgentStartupProbeState agentStartupProbe;
 int smokeWeaponPid = 0;
 std::string smokeNativeWeaponFamily;
 int smokeNativeDenseMap = -1;
@@ -1256,11 +1265,76 @@ std::vector<AgentJournalInteractableState> visibleInteractableJournalStates(Obje
     return states;
 }
 
+bool agentStartupProbeEnabled()
+{
+    const char* enabled = std::getenv("FALLOUT_AGENT_STARTUP_PROBE");
+    return !smokeTestEnabled && agentJournalEnabled()
+        && enabled != nullptr && std::strcmp(enabled, "1") == 0;
+}
+
+void beginAgentStartupLiveProbe()
+{
+    if (!agentStartupProbeEnabled()) return;
+    if (launchOptions.mode == NetworkLaunchMode::Join) {
+        agentStartupProbe.liveCounts = {};
+        agentStartupProbe.liveProbeActive = true;
+        engineExecutionProbeBegin();
+    }
+    agentStartupProbe.nextReport = {};
+}
+
+void reportAgentStartupProbe()
+{
+    if (!agentStartupProbeEnabled() || launchOptions.mode == NetworkLaunchMode::Disabled) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (agentStartupProbe.nextReport.time_since_epoch().count() != 0
+        && now < agentStartupProbe.nextReport) return;
+    agentStartupProbe.nextReport = now + std::chrono::milliseconds(200);
+    const bool host = launchOptions.mode == NetworkLaunchMode::Host;
+    const SessionId currentSession = host && configuredPlayers > 2
+        ? rosterBootstrap.sessionId() : bootstrap.sessionId();
+    const PlayerId local = host ? kHostPlayerId : bootstrap.localPlayerId();
+    const auto pin = host && configuredPlayers > 2 ? rosterBootstrap.identity() : bootstrap.peerIdentity();
+    const ReconnectToken credential = bootstrap.reconnectToken();
+    if (currentSession.value != 0 && currentSession != agentStartupProbe.credentialSession) {
+        agentStartupProbe.credentialSession = currentSession;
+        agentStartupProbe.credential.reset();
+        agentStartupProbe.pin.reset();
+    }
+    const bool credentialValid = !host && isValid(credential);
+    if (credentialValid && !agentStartupProbe.credential.has_value()) agentStartupProbe.credential = credential;
+    if (pin.has_value() && !agentStartupProbe.pin.has_value()) agentStartupProbe.pin = pin;
+    const bool credentialUnchanged = credentialValid && agentStartupProbe.credential.has_value()
+        && reconnectTokensEqual(credential, *agentStartupProbe.credential);
+    const bool pinUnchanged = pin.has_value() && agentStartupProbe.pin == pin;
+    if (agentStartupProbe.liveProbeActive) {
+        const auto delta = engineExecutionProbeEnd();
+        agentStartupProbe.liveCounts.scriptProcedures += delta.scriptProcedures;
+        agentStartupProbe.liveCounts.combatAttacks += delta.combatAttacks;
+        agentStartupProbe.liveCounts.randomDraws += delta.randomDraws;
+        engineExecutionProbeBegin();
+    }
+    char text[768];
+    std::snprintf(text, sizeof(text),
+        "{\"local\":%u,\"session\":%llu,\"world_active\":%d,\"replica_ready\":%d,"
+        "\"queued_events\":%zu,\"queued_checkpoints\":%zu,\"queued_recovery_snapshots\":%zu,\"applied\":%llu,"
+        "\"credential_valid\":%d,\"credential_unchanged\":%d,\"pin_valid\":%d,\"pin_unchanged\":%d,"
+        "\"live_probe_active\":%d,\"live_scripts\":%u,\"live_attacks\":%u,\"live_rng\":%u}",
+        local.value, static_cast<unsigned long long>(currentSession.value), networkWorldActive(), replicaWorldReady,
+        lobby.queuedPeerEventCount(), lobby.queuedAuthoritativeStateCount(), lobby.queuedRecoverySnapshotCount(),
+        static_cast<unsigned long long>(lobby.lastAppliedEvent().value), credentialValid, credentialUnchanged,
+        pin.has_value(), pinUnchanged, agentStartupProbe.liveProbeActive,
+        agentStartupProbe.liveCounts.scriptProcedures, agentStartupProbe.liveCounts.combatAttacks,
+        agentStartupProbe.liveCounts.randomDraws);
+    agentJournalWriteText("multiplayer_startup_probe", text);
+}
+
 void reportAgentWorldState()
 {
     if (!agentJournalEnabled()) {
         return;
     }
+    reportAgentStartupProbe();
     if (!networkWorldActive()) {
         agentJournalWriteWorldExit();
         nextAgentWorldReport = {};
@@ -1277,6 +1351,7 @@ void reportAgentWorldState()
     state.phase = phaseLabel(networkWorldPhase());
     state.connected = networkRuntimeConnected();
     state.combat = networkWorldPhase() == SessionPhase::Combat;
+    state.lootWindowOpen = inven_loot_window_is_active();
     state.combatTurnRevision = networkWorldCombatTurnRevision();
     state.combatOwnerPlayerId = networkWorldActiveCombatOwner().value_or(PlayerId {}).value;
     state.pendingRestMinutes = networkWorldPendingRestMinutes();
@@ -3195,6 +3270,8 @@ void networkRuntimeRequestCombatTurnCheckpoint()
 
 bool networkRuntimeConfigure(int argc, char** argv)
 {
+    if (agentStartupProbe.liveProbeActive) engineExecutionProbeEnd();
+    agentStartupProbe = {};
 #if !FALLOUT_ENABLE_MULTIPLAYER
     launchOptions = {};
     smokeTestEnabled = false;
@@ -9638,6 +9715,7 @@ bool networkRuntimeEnterWorld()
     nextAuthoritativeState = {};
     nextAgentWorldReport = {};
     pendingLocalExitGrid = networkWorldReadyLocalExitGrid();
+    beginAgentStartupLiveProbe();
     reportLobbyStatus();
     return true;
 }
@@ -10830,6 +10908,8 @@ bool networkRuntimeHandleLocalMoneyDrop(Object* source, Object* item, std::uint3
 
 void networkRuntimeLeaveWorld()
 {
+    if (agentStartupProbe.liveProbeActive) engineExecutionProbeEnd();
+    agentStartupProbe = {};
     discardPendingLoadedSave();
     pendingCombatEffectAcks.clear();
     pendingTheftPresentations.clear();
@@ -10847,6 +10927,8 @@ void networkRuntimeLeaveWorld()
 
 void networkRuntimeStop()
 {
+    if (agentStartupProbe.liveProbeActive) engineExecutionProbeEnd();
+    agentStartupProbe = {};
     set_background_processing_when_inactive(false);
     set_input_observer(nullptr);
     storyPlaying = storyFailed = false;
