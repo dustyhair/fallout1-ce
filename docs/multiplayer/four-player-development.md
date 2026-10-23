@@ -391,6 +391,12 @@ and every rest variant. Its SHA-256 is
 This candidate precedes the later host-command sequence and early-cancellation
 follow-ups, which receive their own native controls.
 
+The snapshot-27 identity fix at `c20c7bc` and the host-input sequence fix at
+`8e9c1cf` each pass the complete 50-scenario two-player native matrix and its core
+gate. The latter also passes all 20 enabled CTest checks. All 23 Python tool tests
+pass. The identity revision's separate multiplayer-disabled build passes all
+eight checks; subsequent changes here affect the enabled multiplayer runtime.
+
 The October 23 startup follow-up passes all 20 enabled CTest checks and all
 eight multiplayer-disabled build checks. The animation guard test compiles the
 actual runtime, world and animation functions; ordinary hold, explicit setup
@@ -441,6 +447,15 @@ the exact source built with remote GCC 13 produces
 `c9b39558462468c855479c309ebd4fd3ad7c850e48968b5b27b0d73a4070921a`.
 Successful and classified failed profiles, tunnels and today's isolated remote
 build setup were removed after the waves completed.
+
+Revision `8e9c1cf` also passes the combined four-player cross-host wave with
+matching local and GCC 13 remote builds. The remote process is authenticated as
+player 4 before its reconnect. Travel, rest, trade, rewards, encounter, companions,
+guest-4 dialogue, combat and loot converge at digest `590183459313836962`, with
+zero guest rules. The relay retains its 50 ms delay and 4096-byte fragment bounds.
+The intentional reconnect produces one EPIPE and discards 29,087 queued encrypted
+bytes; all active sockets, buffered bytes and worker threads reach zero afterward.
+The owned remote build tree, isolated profiles and tunnels are removed.
 
 Three real socket controls cover
 byte conservation, bounded queues/backpressure, half-close, forced reset,
