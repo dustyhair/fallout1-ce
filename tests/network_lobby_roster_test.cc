@@ -606,6 +606,123 @@ void testOverlappingIndependentRecoveries()
     wave(PlayerId { 3 }, PlayerId { 4 }, PlayerId { 2 });
 }
 
+void testStalledReaderIsolationAndRecovery(PlayerId stalled)
+{
+    Party party;
+    std::array<PlayerId, 2> healthy;
+    std::size_t healthyIndex = 0;
+    for (unsigned id = 2; id <= 4; ++id)
+        if (PlayerId { id } != stalled) healthy[healthyIndex++] = PlayerId { id };
+    GameEvent nativeEffect;
+    nativeEffect.causedBy = CommandSequence { 1 };
+    nativeEffect.payload = EquipmentChangedEvent { EntityId { 1 } };
+    expect(party.host.publishDeferredEvent(nativeEffect), "pressure fixture starts a snapshot-required journal boundary");
+    WorldSnapshot checkpoint = party.checkpoint();
+    checkpoint.gameGlobalVariables.assign(kMaxSnapshotVariables, 0);
+    checkpoint.mapGlobalVariables.assign(kMaxSnapshotVariables, 0);
+    checkpoint.mapLocalVariables.assign(kMaxSnapshotVariables, 0);
+    std::vector<std::uint8_t> encoded;
+    expect(encodeSnapshot(checkpoint, encoded) == SnapshotError::None && encoded.size() > 90000,
+        "pressure uses large complete valid four-actor checkpoints");
+    std::array<unsigned, 3> seen {};
+    std::array<unsigned, 3> results {};
+    auto pollHealthy = [&]() {
+        party.host.poll();
+        for (PlayerId id : healthy) {
+            auto& guest = party.guest(id);
+            guest.poll();
+            while (auto state = guest.takeAuthoritativeState()) {
+                expect(state->actors.size() == 4 && state->mapLocalVariables.size() == kMaxSnapshotVariables
+                    && state->gameGlobalVariables.size() == kMaxSnapshotVariables
+                    && state->mapGlobalVariables.size() == kMaxSnapshotVariables,
+                    "healthy streams retain every complete checkpoint field under peer backpressure");
+                const unsigned tag = static_cast<unsigned>(state->mapLocalVariables.front());
+                expect(tag > seen[id.value - 2], "healthy checkpoint order stays independent of the stalled stream");
+                seen[id.value - 2] = tag;
+                expect(guest.confirmSnapshotApplied(state->lastIncludedEvent), "healthy peer acknowledges its own applied checkpoint");
+            }
+            while (auto event = guest.takePeerEvent())
+                expect(guest.confirmPeerEventApplied(event->sequence), "healthy event order survives another peer's write backlog");
+            while (auto result = guest.takeCommandResult()) {
+                expect(result->status == CommandStatus::Accepted && result->commandSequence.value == 1
+                    && results[id.value - 2]++ == 0, "healthy peer receives exactly its own command result");
+            }
+        }
+    };
+    auto healthyCommand = [&](PlayerId origin, int rotation) {
+        expect(party.guest(origin).sendLocalFacing(rotation), "healthy peer submits gameplay while another stream is stalled or recovering");
+        std::optional<GameCommand> command;
+        expect(waitUntil([&] {
+            pollHealthy();
+            if (!command) command = party.host.takePeerCommand();
+        }, [&] { return command.has_value(); }), "healthy command progresses without polling the stalled guest");
+        expect(command->playerId == origin && command->actorId == EntityId { origin.value },
+            "healthy command retains its authenticated player and actor under pressure");
+        AuthoritativeCommandResult outcome;
+        outcome.result = { command->sequence, CommandStatus::Accepted, CommandRejection::None, {}, 0 };
+        outcome.event = GameEvent { {}, command->sequence, ActorFacingChangedEvent { command->actorId, rotation } };
+        expect(party.host.sendCommandOutcome(origin, outcome), "healthy result and authoritative event bypass the stalled peer backlog");
+        expect(waitUntil(pollHealthy, [&] {
+            return results[origin.value - 2] == 1
+                && party.host.acknowledgedEvent(healthy[0]) == party.host.latestAuthoritativeEvent()
+                && party.host.acknowledgedEvent(healthy[1]) == party.host.latestAuthoritativeEvent();
+        }), "both healthy streams apply gameplay and independently acknowledge it");
+    };
+    unsigned checkpoints = 0;
+    while (party.host.peerConnected(stalled) && checkpoints < 600) {
+        checkpoint.lastIncludedEvent = party.host.latestAuthoritativeEvent();
+        checkpoint.mapLocalVariables.front() = ++checkpoints;
+        expect(party.host.sendAuthoritativeState(checkpoint), "stalled-reader overflow cannot fail healthy roster broadcasts");
+        expect(waitUntil(pollHealthy, [&] {
+            return seen[healthy[0].value - 2] == checkpoints && seen[healthy[1].value - 2] == checkpoints;
+        }), "both healthy receivers progress while the third receiver never polls");
+        if (checkpoints == 64) healthyCommand(healthy[1], 2);
+    }
+    expect(checkpoints > 64 && checkpoints < 600 && !party.host.peerConnected(stalled)
+        && party.host.connectedPeerIds().size() == 2 && party.host.state() == NetworkLobbyState::Ready,
+        "real TLS queue overflow drops only the stalled roster slot within a bounded checkpoint burst");
+    expect(party.host.acknowledgedEvent(stalled).value == 0,
+        "healthy acknowledgements cannot satisfy the stalled guest's unapplied boundary");
+    expect(party.guest(stalled).disconnectForReconnect(), "stalled client discards only its old stream before pinned reconnect");
+    reattachGuest(party, stalled, EventSequence {});
+    healthyCommand(healthy[0], 3);
+    auto request = party.host.takePeerRecoveryRequest();
+    expect(request.has_value() && request->playerId == stalled && request->lastApplied.value == 0,
+        "backpressured reconnect retains the reserved slot and exact unapplied recovery cursor");
+    checkpoint.lastIncludedEvent = party.host.latestAuthoritativeEvent();
+    checkpoint.actors[healthy[1].value - 1].rotation = 2;
+    checkpoint.actors[healthy[0].value - 1].rotation = 3;
+    expect(party.host.sendRecovery(stalled, request->lastApplied, checkpoint),
+        "replacement stream receives complete native state after healthy gameplay continues");
+    std::optional<WorldSnapshot> recovered;
+    expect(waitUntil([&] {
+        pollHealthy();
+        party.guest(stalled).poll();
+        if (!recovered) recovered = party.guest(stalled).takePeerSnapshot();
+    }, [&] { return recovered.has_value() && !party.guest(stalled).recoveryInProgress(); }),
+        "stalled guest recovers on its own fresh pinned TLS stream");
+    expect(recovered->actors.size() == 4 && recovered->lastIncludedEvent.value == 3
+        && recovered->mapLocalVariables.front() == static_cast<int>(checkpoints)
+        && recovered->actors[healthy[1].value - 1].rotation == 2
+        && recovered->actors[healthy[0].value - 1].rotation == 3
+        && !party.guest(stalled).takeCommandResult().has_value()
+        && party.guest(stalled).confirmSnapshotApplied(recovered->lastIncludedEvent),
+        "targeted recovery is complete and never leaks either healthy command result");
+    for (PlayerId id : healthy)
+        expect(!party.guest(id).takePeerSnapshot().has_value() && party.host.peerConnected(id),
+            "stalled-peer recovery neither replaces healthy streams nor sends them recovery snapshots");
+    expect(party.host.sendLocalFacing(4), "all three streams receive fresh authority after stalled-peer recovery");
+    std::array<std::uint64_t, 3> applied { 3, 3, 3 };
+    applyEvents(party, 4, applied);
+    expect(waitUntil([&] { party.poll(); }, [&] {
+        for (unsigned id = 2; id <= 4; ++id)
+            if (party.host.acknowledgedEvent(PlayerId { id }).value != 4) return false;
+        return true;
+    }), "recovered and healthy streams converge at one independently acknowledged boundary");
+    std::cout << "TLS_STALLED_ROSTER_PASS stalled=" << stalled.value << " checkpoints=" << checkpoints
+              << " checkpoint_bytes=" << encoded.size() << " healthy_commands=2 pinned_recovery=1\n";
+}
+
 void testPendingCommandReconnect()
 {
     Party party;
@@ -878,6 +995,8 @@ int main()
         testPregameChatHandoff();
         testTargetedCompleteSnapshotRecovery();
         testOverlappingIndependentRecoveries();
+        testStalledReaderIsolationAndRecovery(PlayerId { 2 });
+        testStalledReaderIsolationAndRecovery(PlayerId { 4 });
         testPendingCommandReconnect();
         testUnpublishedAndFutureCompletionAcknowledgements();
         testDuplicateStoryAcknowledgementsDoNotStarvePeers();

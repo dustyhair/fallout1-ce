@@ -115,6 +115,15 @@ players three and four, while the other guest submits gameplay. Different
 cursors, reversed checkpoint delivery and delayed acknowledgements remain
 independent, and every stream returns to the same authoritative boundary.
 
+The October 23 TLS pressure checks stop polling player two, then player four,
+while both other guests keep receiving complete checkpoints and authenticated
+command results. After 354 checkpoints of 102,640 bytes, only the stalled
+stream reaches its outbound limit and closes. Pinned reconnect restores that
+slot from a complete four-actor checkpoint, and all streams acknowledge the
+next event independently. Both cases pass five repeated runs. This covers real
+socket backpressure and targeted recovery; it does not simulate native map
+loading or a guest that keeps polling while its game stops applying events.
+
 The registered map-exit conservation probe compiles the actual native world
 bridge against the current game objects. Rejected three- and four-player
 transitions preserve actor bytes, queue records and native registry/context
