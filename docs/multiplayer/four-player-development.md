@@ -425,6 +425,31 @@ equipment, ammo and canonical holder state. Published actor/build/token metadata
 stays byte-identical; new-session credentials use the normal replacement-slot
 policy. This checks journal-visible player state and saved native records.
 
+`tools/test_native_multiplayer_ordinary_encounter.py BINARY CLEAN_DATA_ROOT`
+selects the real Albert preset through the character arrows and approaches an
+installed cave rat through public movement commands. Its native unarmed HUD
+attack starts combat; all four players advance real turns, the living rat makes
+a native attack, and starting-pistol shots kill it. The ordinary victory awards
+the native 25-XP message and returns every peer to Exploration with matching
+human HP/AP/tiles and the same dead NPC. Player 4 then opens that corpse through
+the authenticated loot command, uses native Take All and Escape, and closes the
+real loot window. The empty rat corpse leaves all four inventories unchanged.
+The additive `loot_window_open` journal field observes the existing native UI;
+it does not change gameplay. This proves one natural cave encounter and empty
+corpse UI use, without forcing stats, RNG, AI execution or combat termination.
+It does not claim the whole cave is cleared or that populated corpse transfers
+were exercised in this ordinary encounter.
+Optional `--require-npc-hit` passes ordinary player turns until the rat damages
+a human before finishing the encounter. This passed with Albert's HP falling
+from 28 to 25, followed by matching HP on every peer, natural victory and the
+same guest-4 corpse UI check. Native damage rolls and AI remain unchanged.
+`--require-npc-hit --frontline-player 4` selects Albert through each ordinary
+character screen, approaches with canonical player 4, and uses that player's
+native A key and authenticated opening punch. It passed after a real NPC hit
+reduced player 4's HP, followed by matching human state and dead NPC on all four
+peers, natural victory and the same native corpse UI check. The runner maps
+physical processes to authenticated IDs before choosing the actor.
+
 These checks compare ordinary actor positions, local inventory totals and
 combat turns. They do not claim full-state digest convergence, guest rule-probe
 coverage or completed campaign dialogue acceptance. Successful isolated profiles
