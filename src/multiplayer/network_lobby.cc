@@ -756,7 +756,8 @@ bool NetworkLobby::sendCommandOutcome(AuthoritativeCommandResult outcome)
         || sendAuthoritativeEvent(std::move(*outcome.event));
 }
 
-bool NetworkLobby::sendCommandOutcome(PlayerId origin, AuthoritativeCommandResult outcome)
+bool NetworkLobby::sendCommandOutcome(PlayerId origin, AuthoritativeCommandResult outcome,
+    std::uint64_t expectedStreamGeneration)
 {
     if (!rosterHost()) {
         return origin == kGuestPlayerId && sendCommandOutcome(std::move(outcome));
@@ -768,15 +769,25 @@ bool NetworkLobby::sendCommandOutcome(PlayerId origin, AuthoritativeCommandResul
         outcome.result.firstEventSequence = outcome.event->sequence;
         outcome.result.eventCount = 1;
     }
-    ProtocolEnvelope envelope;
-    envelope.sessionId = _sessionId;
-    envelope.sequence = nextSendSequence(origin);
-    if (encodeCommandResult(outcome.result, envelope) != GameplayWireError::None) return false;
-    if (peerConnected(origin)) sendToRosterPeer(origin, std::move(envelope));
+    // An old native action may finish after its origin replaces the stream.
+    // Its retained intent will replay on that new stream in command order.
+    if (expectedStreamGeneration == 0 || expectedStreamGeneration == peerStreamGeneration(origin)) {
+        ProtocolEnvelope envelope;
+        envelope.sessionId = _sessionId;
+        envelope.sequence = nextSendSequence(origin);
+        if (encodeCommandResult(outcome.result, envelope) != GameplayWireError::None) return false;
+        if (peerConnected(origin)) sendToRosterPeer(origin, std::move(envelope));
+    }
     // The authoritative effect belongs to the whole party even if its origin
     // disconnected before the result could be delivered.
     return !outcome.event.has_value() || outcome.replayed
         || sendAuthoritativeEvent(std::move(*outcome.event));
+}
+
+std::uint64_t NetworkLobby::peerStreamGeneration(PlayerId playerId) const
+{
+    return rosterHost() && playerId.value >= 2 && sheet(playerId) != nullptr
+        ? _rosterPeers[playerId.value - 1].streamGeneration : 0;
 }
 
 bool NetworkLobby::publishLocalCommandOutcome(AuthoritativeCommandResult outcome)
@@ -905,6 +916,10 @@ void NetworkLobby::closeRosterPeer(PlayerId playerId, NetworkLobbyError error)
     peer.error = error;
     _recoveryRequests.erase(std::remove_if(_recoveryRequests.begin(), _recoveryRequests.end(),
         [playerId](const PeerRecoveryRequest& request) { return request.playerId == playerId; }), _recoveryRequests.end());
+    // A replacement stream resends its unconfirmed intent. Retaining the old
+    // stream's queued copy would return the same result twice after reattach.
+    _peerCommands.erase(std::remove_if(_peerCommands.begin(), _peerCommands.end(),
+        [playerId](const GameCommand& command) { return command.playerId == playerId; }), _peerCommands.end());
 }
 
 bool NetworkLobby::disconnectPeer(PlayerId playerId)
@@ -1358,6 +1373,8 @@ bool NetworkLobby::reattachPeerTransport(NetworkPeerStream peer)
         || peer.nextSendSequence == std::numeric_limits<std::uint64_t>::max()
         || peer.nextReceiveSequence == std::numeric_limits<std::uint64_t>::max()) return false;
     RosterPeer& slot = _rosterPeers[peer.playerId.value - 1];
+    if (slot.streamGeneration == std::numeric_limits<std::uint64_t>::max()) return false;
+    ++slot.streamGeneration;
     slot.transport = std::move(peer.transport);
     slot.nextSend = peer.nextSendSequence;
     slot.nextReceive = peer.nextReceiveSequence;

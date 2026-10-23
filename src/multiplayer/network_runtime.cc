@@ -547,7 +547,11 @@ std::deque<std::pair<EventSequence, LootStartedEvent>> pendingLootPresentations;
 std::chrono::steady_clock::time_point nextAuthoritativeState;
 std::chrono::steady_clock::time_point nextAgentWorldReport;
 std::optional<std::int32_t> pendingLocalRestRequest;
-std::optional<GameCommand> deferredPeerRestCommand;
+struct DeferredPeerRestCommand {
+    GameCommand command;
+    std::uint64_t streamGeneration;
+};
+std::optional<DeferredPeerRestCommand> deferredPeerRestCommand;
 
 bool queueEventStatesEqual(const std::vector<QueueEventState>& lhs, const std::vector<QueueEventState>& rhs)
 {
@@ -2221,8 +2225,9 @@ static void pumpInitialWorldWaiting()
 {
     presentPendingGameChatMessages();
     while (auto command = lobby.takePeerCommand()) {
+        const auto streamGeneration = lobby.peerStreamGeneration(command->playerId);
         auto result = networkWorldProcessCommand(*command);
-        lobby.sendCommandOutcome(command->playerId, std::move(result));
+        lobby.sendCommandOutcome(command->playerId, std::move(result), streamGeneration);
     }
     if (!initialWorldCheckpoint.has_value()) return;
     while (auto request = lobby.takePeerRecoveryRequest())
@@ -2627,11 +2632,25 @@ void networkRuntimeBackgroundProcess()
             }
             }
             if (snapshotCapacityFailed()) return;
-            while (std::optional<GameCommand> command = deferredPeerRestCommand.has_value()
-                    ? std::exchange(deferredPeerRestCommand, std::nullopt)
-                    : lobby.takePeerCommand()) {
+            for (;;) {
+                std::optional<GameCommand> command;
+                std::uint64_t streamGeneration = 0;
+                if (deferredPeerRestCommand.has_value()) {
+                    auto pending = std::move(*deferredPeerRestCommand);
+                    deferredPeerRestCommand.reset();
+                    command = std::move(pending.command);
+                    streamGeneration = pending.streamGeneration;
+                    // This intent has not executed. The replacement stream's
+                    // retained resend owns execution after a generation change.
+                    if (streamGeneration != lobby.peerStreamGeneration(command->playerId)
+                        || (streamGeneration != 0 && !lobby.peerConnected(command->playerId))) continue;
+                } else {
+                    command = lobby.takePeerCommand();
+                    if (!command.has_value()) break;
+                    streamGeneration = lobby.peerStreamGeneration(command->playerId);
+                }
                 if (pipboy_is_open() && std::holds_alternative<RestCommand>(command->payload)) {
-                    deferredPeerRestCommand = std::move(*command);
+                    deferredPeerRestCommand = DeferredPeerRestCommand { std::move(*command), streamGeneration };
                     break;
                 }
                 auto weaponBefore = nativeWeaponBefore(*command);
@@ -2685,7 +2704,7 @@ void networkRuntimeBackgroundProcess()
                     && !std::holds_alternative<InteractCommand>(command->payload)
                     && !std::holds_alternative<PickupCommand>(command->payload)
                     && !std::holds_alternative<LootCommand>(command->payload);
-                bool outcomeSent = lobby.sendCommandOutcome(command->playerId, std::move(outcome));
+                bool outcomeSent = lobby.sendCommandOutcome(command->playerId, std::move(outcome), streamGeneration);
                 if (smokeActionCheckpoint
                     && smokeScenario == SmokeScenario::CombatReconnect) {
                     smokeCombatAttackAccepted = true;

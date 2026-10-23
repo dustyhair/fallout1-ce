@@ -461,6 +461,23 @@ Three real socket controls cover
 byte conservation, bounded queues/backpressure, half-close, forced reset,
 subsequent reconnect and complete worker/socket cleanup.
 
+A subsequent movie/reconnect run exposed duplicate results on a replacement
+stream. Retiring a peer now removes only that peer's unexecuted queued commands.
+Native commands already executing retain their origin stream generation: their
+effects still enter the shared journal once, while the new stream receives its
+results through ordered replay of its retained intents. Held rest requests use
+the same retirement rule. The guest continues to reject unsolicited or
+out-of-order command results.
+
+Real TLS regressions cover a queued command beside a healthy peer's queued
+command, an in-flight completion, and an in-flight second command whose first
+result was lost. The old behavior reproduces the fatal duplicate or ordering
+failure; the fix preserves both healthy streams and exactly one effect per
+command. The fixed build passes all 20 CTest gates, mixed-preset native
+save/load/chat and second-slot inspection, and five movie/reconnect runs:
+one three-player session and four four-player sessions. Every native run reaches
+Ending with matching peer digests and zero guest rules.
+
 ## Ordinary native UI acceptance, October 23
 
 `tools/test_native_multiplayer_interactive_roster.py BINARY CLEAN_DATA_ROOT

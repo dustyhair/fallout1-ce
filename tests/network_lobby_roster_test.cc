@@ -490,9 +490,9 @@ void testAcknowledgementSpoofAndCommandQueueBounds()
         if (command->playerId == PlayerId { 2 }) honest++;
         else if (command->playerId == PlayerId { 3 }) malicious++;
     }
-    expect(honest == 1 && malicious == 64 && flooded.host.connectedPeerIds().size() == 2
+    expect(honest == 1 && malicious == 0 && flooded.host.connectedPeerIds().size() == 2
             && flooded.host.peerError(PlayerId { 3 }) == NetworkLobbyError::UnexpectedMessage,
-        "one peer's command quota preserves other guests and their queued intents");
+        "closing an overflowing peer discards only its queued intents and preserves healthy guests");
 }
 
 void testRosterCredentials()
@@ -871,6 +871,177 @@ void testPendingCommandReconnect()
         "replayed command neither duplicates history nor replaces other guests");
 }
 
+void testInflightCommandReconnectStreamOwnership()
+{
+    for (bool lostEarlierResult : { false, true }) {
+        Party party;
+        const PlayerId origin { 4 };
+        auto& guest = party.guest(origin);
+        const std::size_t count = lostEarlierResult ? 2 : 1;
+        expect(guest.sendLocalFacing(2) && (!lostEarlierResult || guest.sendLocalFacing(3)),
+            "in-flight fixture retains every unconfirmed original intent");
+        std::vector<GameCommand> original;
+        expect(waitUntil([&] {
+            party.poll();
+            while (auto command = party.host.takePeerCommand()) original.push_back(*command);
+        }, [&] { return original.size() == count; }), "original intents leave the stream queue before native execution completes");
+        const auto originalGeneration = party.host.peerStreamGeneration(origin);
+        auto outcomeFor = [](const GameCommand& command) {
+            AuthoritativeCommandResult outcome;
+            outcome.result = { command.sequence, CommandStatus::Accepted, CommandRejection::None, {}, 0 };
+            outcome.event = GameEvent { {}, command.sequence,
+                ActorFacingChangedEvent { command.actorId, std::get<FaceCommand>(command.payload).rotation } };
+            return outcome;
+        };
+        if (lostEarlierResult) {
+            // Do not poll the guest: result one is lost with the original TLS
+            // stream while native command two remains on the executor stack.
+            expect(party.host.sendCommandOutcome(origin, outcomeFor(original.front()), originalGeneration),
+                "first native effect commits before its old-stream result can be consumed");
+        }
+        expect(guest.disconnectForReconnect(), "in-flight command origin drops its original stream");
+        expect(waitUntil([&] { party.poll(); }, [&] { return !party.host.peerConnected(origin); }),
+            "host retires only the disconnected command stream");
+        reattachGuest(party, origin, {});
+        const auto replacementGeneration = party.host.peerStreamGeneration(origin);
+        expect(originalGeneration != 0 && replacementGeneration != 0 && originalGeneration != replacementGeneration,
+            "authenticated replacement has a distinct local stream generation");
+        std::vector<GameCommand> resent;
+        expect(waitUntil([&] {
+            party.poll();
+            while (auto command = party.host.takePeerCommand()) resent.push_back(*command);
+        }, [&] { return resent.size() == count; }), "replacement resends all unconfirmed intents in their original order");
+        for (std::size_t index = 0; index < count; ++index) {
+            expect(resent[index].playerId == origin && resent[index].sequence == original[index].sequence,
+                "reattach preserves canonical actor intent and sequence ordering");
+        }
+        expect(party.host.sendCommandOutcome(origin, outcomeFor(original.back()), originalGeneration),
+            "late old-stream native completion still journals its effect after replacement");
+        expect(party.host.latestAuthoritativeEvent().value == count,
+            "each completed native effect has exactly one canonical journal event");
+        party.poll();
+        expect(guest.state() == NetworkLobbyState::Ready && !guest.takeCommandResult().has_value(),
+            "late old-stream results cannot duplicate or bypass the replacement's pending front");
+        for (std::size_t index = 0; index < count; ++index) {
+            auto replay = outcomeFor(resent[index]);
+            replay.replayed = true;
+            replay.result.firstEventSequence = EventSequence { index + 1 };
+            replay.result.eventCount = 1;
+            expect(party.host.sendCommandOutcome(origin, replay, replacementGeneration),
+                "current-stream replay delivers its cached result without repeating native effects");
+        }
+        auto request = party.host.takePeerRecoveryRequest();
+        expect(request.has_value() && request->playerId == origin
+                && party.host.sendRecovery(origin, request->lastApplied, party.checkpoint()),
+            "replacement receives the complete state containing all old-stream effects");
+        std::vector<CommandResult> results;
+        std::optional<WorldSnapshot> checkpoint;
+        expect(waitUntil([&] {
+            party.poll();
+            while (auto result = guest.takeCommandResult()) results.push_back(*result);
+            if (!checkpoint) checkpoint = guest.takePeerSnapshot();
+        }, [&] { return results.size() == count && checkpoint.has_value() && !guest.recoveryInProgress(); }),
+            "replacement consumes one ordered result per intent and its complete recovery checkpoint");
+        for (std::size_t index = 0; index < count; ++index) {
+            expect(results[index].commandSequence == original[index].sequence
+                    && results[index].status == CommandStatus::Accepted,
+                "pending result ordering survives both lost earlier results and late native completion");
+        }
+        expect(checkpoint->lastIncludedEvent.value == count
+                && guest.confirmSnapshotApplied(checkpoint->lastIncludedEvent),
+            "replacement applies every native effect through one current-stream checkpoint");
+        std::array<std::uint64_t, 3> applied {};
+        for (std::size_t index = 0; index < party.guests.size(); ++index)
+            if (party.guests[index].localPlayerId() == origin) applied[index] = count;
+        applyEvents(party, count, applied);
+        expect(party.host.latestAuthoritativeEvent().value == count
+                && party.host.connectedPeerIds().size() == 3 && guest.state() == NetworkLobbyState::Ready,
+            "replays preserve healthy peers and cannot duplicate the canonical effect journal");
+        std::cout << "TLS_INFLIGHT_RECONNECT_PASS pending=" << count
+                  << " old_result_suppressed=1 ordered_replays=" << results.size()
+                  << " effects_once=" << count << " healthy_peers=2\n";
+    }
+}
+
+void testQueuedCommandReconnectPreservesHealthyPeer()
+{
+    Party party;
+    const PlayerId missing { 4 };
+    const PlayerId healthy { 3 };
+    auto& guest = party.guest(missing);
+    auto& observer = party.guest(healthy);
+    const auto missingReceive = party.host.nextReceiveSequence(missing);
+    const auto healthyReceive = party.host.nextReceiveSequence(healthy);
+    expect(guest.sendLocalFacing(2) && observer.sendLocalFacing(3),
+        "reconnecting and healthy peers each queue a command over actual TLS");
+    expect(waitUntil([&] { party.poll(); }, [&] {
+        return party.host.nextReceiveSequence(missing) == missingReceive + 1
+            && party.host.nextReceiveSequence(healthy) == healthyReceive + 1;
+    }), "host authenticates both commands without executing either queued intent");
+    expect(guest.disconnectForReconnect(), "fourth peer disconnects while its command remains queued");
+    expect(waitUntil([&] { party.poll(); }, [&] { return !party.host.peerConnected(missing); }),
+        "host retires the stream before consuming its queued command");
+    reattachGuest(party, missing, EventSequence {});
+    expect(waitUntil([&] { party.poll(); }, [&] { return party.host.nextReceiveSequence(missing) == 3; }),
+        "replacement TLS stream authenticates the same retained command sequence again");
+
+    unsigned missingCommands = 0;
+    unsigned healthyCommands = 0;
+    while (auto command = party.host.takePeerCommand()) {
+        expect(command->sequence.value == 1, "reconnect preserves each peer's original pending command sequence");
+        if (command->playerId == missing) ++missingCommands;
+        else if (command->playerId == healthy) ++healthyCommands;
+        else expect(false, "queued reconnect fixture received an unrelated command");
+        // A repeated command returns the same cached rejection. It must not
+        // generate two results on the replacement stream for one pending ID.
+        AuthoritativeCommandResult outcome;
+        outcome.result = { command->sequence, CommandStatus::Rejected, CommandRejection::WrongPhase, {}, 0 };
+        outcome.replayed = command->playerId == missing && missingCommands > 1;
+        expect(party.host.sendCommandOutcome(command->playerId, outcome), "queued command outcome targets its authenticated origin");
+    }
+    unsigned missingResults = 0;
+    unsigned healthyResults = 0;
+    expect(waitUntil([&] {
+        party.poll();
+        while (auto result = guest.takeCommandResult()) {
+            expect(result->commandSequence.value == 1, "replacement receives its original command result");
+            ++missingResults;
+        }
+        while (auto result = observer.takeCommandResult()) {
+            expect(result->commandSequence.value == 1, "healthy queued command keeps its own result");
+            ++healthyResults;
+        }
+    }, [&] {
+        return (missingResults != 0 && healthyResults != 0) || guest.state() == NetworkLobbyState::Failed;
+    }), "queued intents return results after authenticated reconnect");
+    std::cout << "TLS_QUEUED_RECONNECT_PROBE missing_commands=" << missingCommands
+              << " healthy_commands=" << healthyCommands << " missing_results=" << missingResults
+              << " guest_failed=" << (guest.state() == NetworkLobbyState::Failed) << '\n';
+    expect(guest.state() == NetworkLobbyState::Ready && missingCommands == 1 && missingResults == 1,
+        "replacement receives exactly one outcome without a duplicate-result fatal error");
+    expect(observer.state() == NetworkLobbyState::Ready && healthyCommands == 1 && healthyResults == 1,
+        "retiring one peer preserves the other peer's queued command and result");
+
+    auto request = party.host.takePeerRecoveryRequest();
+    expect(request.has_value() && request->playerId == missing
+            && party.host.sendRecovery(missing, request->lastApplied, party.checkpoint()),
+        "replacement retains its own complete-state recovery request");
+    std::optional<WorldSnapshot> state;
+    expect(waitUntil([&] {
+        party.poll();
+        if (!state) state = guest.takePeerSnapshot();
+    }, [&] { return state.has_value() && !guest.recoveryInProgress(); }), "replacement checkpoint still completes after command retry");
+    expect(guest.confirmSnapshotApplied(state->lastIncludedEvent) && guest.sendLocalFacing(4),
+        "recovered peer can submit the next command after one retained result");
+    std::optional<GameCommand> later;
+    expect(waitUntil([&] { party.poll(); if (!later) later = party.host.takePeerCommand(); },
+        [&] { return later.has_value(); }), "later gameplay progresses on the same replacement stream");
+    expect(later->playerId == missing && later->sequence.value == 2
+            && !party.host.takePeerCommand().has_value() && party.host.connectedPeerIds().size() == 3,
+        "reconnect neither duplicates the later intent nor disconnects healthy peers");
+    std::cout << "TLS_QUEUED_COMMAND_RECONNECT_PASS missing=4 healthy=3 pending_resend=1 results=1 healthy_preserved=1 later_command=1\n";
+}
+
 void testUnpublishedAndFutureCompletionAcknowledgements()
 {
     Party unpublishedEnding;
@@ -1092,6 +1263,8 @@ int main()
         testStalledReaderIsolationAndRecovery(PlayerId { 2 });
         testStalledReaderIsolationAndRecovery(PlayerId { 4 });
         testPendingCommandReconnect();
+        testQueuedCommandReconnectPreservesHealthyPeer();
+        testInflightCommandReconnectStreamOwnership();
         testUnpublishedAndFutureCompletionAcknowledgements();
         testDuplicateStoryAcknowledgementsDoNotStarvePeers();
         testNonJournaledEndingSurvivesReconnect();

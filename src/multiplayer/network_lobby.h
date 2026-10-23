@@ -147,7 +147,9 @@ public:
         std::int32_t elevation = -1,
         ItemDescriptor itemDescriptor = {});
     bool sendCommandOutcome(AuthoritativeCommandResult outcome);
-    bool sendCommandOutcome(PlayerId origin, AuthoritativeCommandResult outcome);
+    bool sendCommandOutcome(PlayerId origin, AuthoritativeCommandResult outcome,
+        std::uint64_t expectedStreamGeneration = 0);
+    std::uint64_t peerStreamGeneration(PlayerId playerId) const;
     bool publishLocalCommandOutcome(AuthoritativeCommandResult outcome);
     bool publishDeferredEvent(GameEvent event);
     std::optional<GameCommand> takePeerCommand();
@@ -240,6 +242,7 @@ private:
 
     struct RosterPeer {
         std::unique_ptr<Transport> transport;
+        std::uint64_t streamGeneration = 1;
         std::uint64_t nextSend = 2;
         std::uint64_t nextReceive = 2;
         NetworkLobbyError error = NetworkLobbyError::None;
