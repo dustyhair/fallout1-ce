@@ -397,6 +397,15 @@ gate. The latter also passes all 20 enabled CTest checks. All 23 Python tool tes
 pass. The identity revision's separate multiplayer-disabled build passes all
 eight checks; subsequent changes here affect the enabled multiplayer runtime.
 
+The final combat-entry revision `ffd7644` also passes all 50 two-player native
+compatibility scenarios and the core gate. Both processes exit successfully in
+every scenario, including combat reconnect, both town directions, queued travel
+and every rest variant. The tested local binary SHA-256 is
+`ee487cd56fc18e98419428014e9be93ff6c880e359ed34c356aa423909baf478`.
+This compatibility matrix complements the four-player native and cross-host
+checks below; ordinary four-player campaign completion remains open. Temporary
+profiles and logs are removed after recording the result here.
+
 The October 23 startup follow-up passes all 20 enabled CTest checks and all
 eight multiplayer-disabled build checks. The animation guard test compiles the
 actual runtime, world and animation functions; ordinary hold, explicit setup
@@ -473,10 +482,21 @@ Real TLS regressions cover a queued command beside a healthy peer's queued
 command, an in-flight completion, and an in-flight second command whose first
 result was lost. The old behavior reproduces the fatal duplicate or ordering
 failure; the fix preserves both healthy streams and exactly one effect per
-command. The fixed build passes all 20 CTest gates, mixed-preset native
+command. Revision `db9f0fc` passes all 20 CTest gates, mixed-preset native
 save/load/chat and second-slot inspection, and five movie/reconnect runs:
 one three-player session and four four-player sessions. Every native run reaches
 Ending with matching peer digests and zero guest rules.
+
+The final combat-entry revision `ffd7644` passes all 21 enabled CTest gates and
+a separate full multiplayer-disabled build with eight passing checks. Its exact
+source also builds with remote GCC 13 and passes the promoted TLS reconnect
+regressions and all 13 native combat-entry guards there. The combined four-player
+cross-host relay wave converges at digest `17189346879046363628`, with zero guest
+rules, including actual remote-player-4 reconnect. The intentional reconnect
+produces one EPIPE and discards 33,491 queued encrypted bytes; transport buffers,
+sockets and workers drain completely. The remote fixture covers the non-story
+features; local native story/reconnect coverage is recorded above. All owned
+remote build/profile trees and tunnels are removed.
 
 ## Ordinary native UI acceptance, October 23
 
@@ -673,10 +693,11 @@ now passes without widening transient-helper exceptions or disabling strict
 script/identity checks.
 
 Four-player ordinary campaign completion is still open. In particular, exercise
-longer interactive combat encounters, ordinary dialogue and simultaneous voting,
-trade UI between different player pairs, quest reward flows, loot rotation,
-world-map/rest consent, companion recruitment and unclassified content scripts with all four
-players. Check every peer's digest and rule counters across those boundaries.
+clean native exit, saving and rest after longer combat encounters, ordinary
+dialogue and simultaneous voting, quest reward flows, loot rotation,
+world-map/rest consent, companion recruitment and unclassified content scripts
+with all four players. Check every peer's digest and rule counters across those
+boundaries.
 Run extended sessions and save/reconnect interruption cases on supported
 platforms before treating this branch as release-ready.
 
