@@ -6,6 +6,7 @@ player commands. No smoke setup, stat changes, forced AI or combat-exit helper.
 """
 
 import argparse
+import collections
 import json
 import pathlib
 import re
@@ -66,6 +67,7 @@ def enter_albert_campaign(session, frontline_player=1):
     session.verify_entry()
     if actor(session.state(1), frontline_player)['name'] != 'Albert':
         raise RuntimeError('normal character arrows did not select Albert for the frontline player')
+    return {entry['player_id']: entry['hp'] for entry in session.state(1)['players']}
 
 
 def settled_state(session, process):
@@ -242,6 +244,44 @@ def loot(session, corpse):
     print('NATIVE_ORDINARY_CORPSE_UI_PASS looter=4 authenticated_command=1 native_window_observed=1 native_take_all_and_escape=1 empty_corpse=1 inventory_unchanged=4', flush=True)
 
 
+def use_starting_stimpak(session, initial_full_hp):
+    process = session.process_for_id(4)
+    before_hp = {entry['player_id']: entry['hp'] for entry in session.state(1)['players']}
+
+    def inventory(player_id):
+        fields = ('entity_id', 'holder_id', 'pid', 'quantity', 'equipped', 'left_hand', 'right_hand', 'armor', 'ammo')
+        return tuple(sorted(tuple(item[field] for field in fields)
+                            for item in session.state(session.process_for_id(player_id))['local_inventory']))
+
+    def counts():
+        result = collections.Counter()
+        for item in session.state(process)['local_inventory']:
+            result[item['pid']] += item['quantity']
+        return result
+
+    before_inventory = {player_id: inventory(player_id) for player_id in range(1, 5)}
+    expected_counts = counts()
+    expected_counts[40] -= 1
+    state = session.state(process)
+    item = next(entry for entry in state['local_inventory'] if entry['pid'] == 40 and entry['quantity'] > 0)
+    target = actor(state, 4)['entity_id']
+    if item['holder_id'] != target:
+        raise RuntimeError('starting stimpak does not belong to canonical player 4')
+    session.command(process, f"game_use_item {item['entity_id']} {target}")
+    session.wait(lambda: counts() == expected_counts and all(actor(session.state(peer), 4)['hp'] > before_hp[4]
+                                                           for peer in session.processes),
+                 'canonical guest-4 native starting-stimpak consumption and replicated healing')
+    session.wait(lambda: len({settled_state(session, peer) for peer in session.processes}) == 1,
+                 'four native HP/AP/tile states after real stimpak use')
+    for player_id in (1, 2, 3):
+        if actor(session.state(1), player_id)['hp'] != before_hp[player_id] or inventory(player_id) != before_inventory[player_id]:
+            raise RuntimeError(f'guest-4 self healing changed observer player {player_id}')
+    after_hp = actor(session.state(1), 4)['hp']
+    if after_hp > initial_full_hp:
+        raise RuntimeError('native stimpak healing exceeded the ordinary full-HP starting actor')
+    print(f'NATIVE_ORDINARY_STIMPAK_PASS consumer=4 owned_starting_item=1 authenticated_use=1 consumed=1 hp_before={before_hp[4]} hp_after={after_hp} initial_full_hp={initial_full_hp} hp_cap_preserved=1 other_player_hp_inventory_unchanged=3 replicated_hp_ap_tiles=4 helper_setup=0', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=pathlib.Path)
@@ -250,16 +290,21 @@ def main():
     parser.add_argument('--keep-profiles', action='store_true')
     parser.add_argument('--require-npc-hit', action='store_true', help='Pass normal human turns until a native NPC attack reduces human HP, then finish the encounter. Native RNG remains unchanged.')
     parser.add_argument('--frontline-player', type=int, choices=(1, 4), default=1, help='Canonical player who approaches and starts the encounter. Guest controls select ordinary Albert presets for every player before admission.')
+    parser.add_argument('--use-starting-stimpak', action='store_true', help='After real NPC damage and victory, consume one real owned stimpak through player 4\'s authenticated self-use command.')
     args = parser.parse_args()
+    if args.use_starting_stimpak and (not args.require_npc_hit or args.frontline_player != 4):
+        parser.error('--use-starting-stimpak requires --require-npc-hit --frontline-player 4')
     root = pathlib.Path(tempfile.mkdtemp(prefix='fallout-ordinary-encounter-', dir='/var/tmp'))
     print(f'NATIVE_ORDINARY_ENCOUNTER_START root={root}', flush=True)
     session = NativeSession(args.binary.resolve(), args.data_root.resolve(), args.port, root)
     success = False
     try:
         session.start()
-        enter_albert_campaign(session, args.frontline_player)
+        initial_full_hp = enter_albert_campaign(session, args.frontline_player)
         corpse = encounter(session, args.require_npc_hit, args.frontline_player)
         loot(session, corpse)
+        if args.use_starting_stimpak:
+            use_starting_stimpak(session, initial_full_hp[4])
         success = True
     finally:
         session.close()

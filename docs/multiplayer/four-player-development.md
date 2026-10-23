@@ -474,6 +474,26 @@ native A key and authenticated opening punch. It passed after a real NPC hit
 reduced player 4's HP, followed by matching human state and dead NPC on all four
 peers, natural victory and the same native corpse UI check. The runner maps
 physical processes to authenticated IDs before choosing the actor.
+Adding `--use-starting-stimpak` to that guest-4 control consumes one real owned
+starting stimpak after the fight through its authenticated self-use command.
+It passed with player 4 healing from 26 to its original full 28 HP, exactly one
+stimpak removed, players 1 through 3 retaining HP and complete local inventory
+records, and matching human HP/AP/tiles on all four peers. The runner rejects
+healing above the full-HP starting baseline. Damage, items and healing use the
+ordinary native game rules.
+
+`tools/test_native_multiplayer_ordinary_loot.py BINARY CLEAN_DATA_ROOT` starts
+another ordinary session and has player 4 approach the installed Bones item
+container at tile 17488. The real loot window and native Take All transfer its
+one Knife and one 10mm AP clip into player 4's own inventory with the correct
+canonical holder. Players 1 through 3 retain their complete local inventory
+records, and all four journals agree on human HP/AP/positions after approach.
+The window closes normally; reopening and taking again leaves every inventory
+unchanged. This is populated container coverage. All 20 installed entrance rats
+have empty inventories, so it is not a claim about populated creature drops.
+Both ordinary encounter controls and this container check pass with the initial
+readiness barrier enabled. The shared ordinary driver waits for the public
+ALL PLAYERS READY status before submitting gameplay actions.
 
 These checks compare ordinary actor positions, local inventory totals and
 combat turns. They do not claim full-state digest convergence, guest rule-probe
