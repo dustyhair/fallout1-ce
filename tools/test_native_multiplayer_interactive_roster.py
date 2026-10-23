@@ -201,6 +201,73 @@ class NativeSession:
                       f'player {player_id} mouse movement replication')
         print('NATIVE_INTERACTIVE_MOVEMENT_PASS players=4 actual_mouse_input=1 replicated_positions=1', flush=True)
 
+    def combat(self):
+        weapons = {}
+        for player_id in range(1, 5):
+            process = self.process_for_id(player_id)
+            weapons[player_id] = next(item['entity_id'] for item in self.state(process)['local_inventory'] if item['pid'] == 8)
+            self.command(process, f'game_equip 0 {weapons[player_id]} 0 1')
+        self.wait(lambda: all(any(item['entity_id'] == weapons[player_id] and item['right_hand']
+                                  for item in self.state(self.process_for_id(player_id))['local_inventory'])
+                              for player_id in weapons), 'four real starting pistols equipped')
+
+        def ammo(player_id):
+            return next(item['ammo'] for item in self.state(self.process_for_id(player_id))['local_inventory']
+                        if item['entity_id'] == weapons[player_id])
+
+        def start(player_id):
+            self.input(self.process_for_id(player_id), 'key a')
+            self.wait(lambda: all(self.state(peer)['phase'] == 'combat' for peer in self.processes), 'ordinary A-key combat start')
+
+        start(4)
+        attacked, ended = set(), set()
+        deadline = time.monotonic() + 80
+        while time.monotonic() < deadline and ended != {1, 2, 3, 4}:
+            authority = self.state(1)
+            if authority['phase'] == 'exploration':
+                start(next(player_id for player_id in range(1, 5) if player_id not in ended))
+                continue
+            owner = authority['combat_owner_player_id']
+            revision = authority['combat_turn_revision']
+            if owner not in range(1, 5):
+                time.sleep(0.05)
+                continue
+            process = self.process_for_id(owner)
+            self.wait(lambda: self.state(process)['combat_owner_player_id'] == owner
+                              and self.state(process)['combat_turn_revision'] == revision,
+                      f'player {owner} native turn presentation')
+            if owner not in attacked:
+                targets = sorted((target for target in self.state(process)['visible_critters']
+                                  if target['hp'] > 0 and target['distance'] <= 25), key=lambda target: target['distance'])
+                for target in targets:
+                    before_ammo = ammo(owner)
+                    before_ap = next(actor['ap'] for actor in self.state(process)['players'] if actor['player_id'] == owner)
+                    self.command(process, f"game_attack {target['entity_id']} 2")
+                    action_deadline = time.monotonic() + 2
+                    while ammo(owner) == before_ammo and time.monotonic() < action_deadline:
+                        time.sleep(0.05)
+                    if ammo(owner) != before_ammo:
+                        after_ap = next(actor['ap'] for actor in self.state(process)['players'] if actor['player_id'] == owner)
+                        if ammo(owner) != before_ammo - 1 or after_ap >= before_ap:
+                            raise RuntimeError(f'player {owner} native pistol ammo/AP cost diverged')
+                        attacked.add(owner)
+                        print(f'NATIVE_INTERACTIVE_COMBAT_SHOT player={owner} turn={revision} target={target["entity_id"]} ammo_cost=1 ap_before={before_ap} ap_after={after_ap}', flush=True)
+                        break
+            self.input(process, 'key space')
+            self.wait(lambda: self.state(1)['phase'] != 'combat' or self.state(1)['combat_turn_revision'] != revision,
+                      f'player {owner} native Space end-turn', timeout=15)
+            if owner in attacked:
+                ended.add(owner)
+        if attacked != {1, 2, 3, 4} or ended != {1, 2, 3, 4}:
+            raise RuntimeError(f'ordinary combat did not exercise all four actors: attacks={attacked} end_turns={ended}')
+        def turn_state(process):
+            state = self.state(process)
+            return (state['phase'], state['combat_owner_player_id'], state['combat_turn_revision'],
+                    tuple((actor['player_id'], actor['hp'], actor['ap']) for actor in state['players']))
+        self.wait(lambda: len({turn_state(peer) for peer in self.processes}) == 1,
+                  'final native combat turn/HP/AP replication')
+        print('NATIVE_INTERACTIVE_COMBAT_PASS players=4 native_a_key_start=1 actual_starting_pistols=1 authenticated_attacks=4 native_space_end_turns=4 replicated_turn_hp_ap=1 helper_setup=0 bounded_round=1', flush=True)
+
     def close(self):
         for process in self.processes.values():
             if process.poll() is None:
@@ -220,6 +287,7 @@ def main():
     parser.add_argument('--trade', action='store_true')
     parser.add_argument('--chat', action='store_true')
     parser.add_argument('--movement', action='store_true')
+    parser.add_argument('--combat', action='store_true', help='Run a bounded ordinary native combat round using starting pistols, public commands and native A/Space input.')
     parser.add_argument('--hold', type=int, default=0, help='Leave the isolated ordinary session open for bounded investigation after entry.')
     parser.add_argument('--keep-profiles', action='store_true')
     args = parser.parse_args()
@@ -237,7 +305,9 @@ def main():
             session.chat()
         if args.movement:
             session.movement()
-        print('NATIVE_INTERACTIVE_ROSTER_PASS ' + json.dumps({'players': 4, 'trade': args.trade, 'chat': args.chat, 'movement': args.movement}), flush=True)
+        if args.combat:
+            session.combat()
+        print('NATIVE_INTERACTIVE_ROSTER_PASS ' + json.dumps({'players': 4, 'trade': args.trade, 'chat': args.chat, 'movement': args.movement, 'combat': args.combat}), flush=True)
         if args.hold:
             time.sleep(min(args.hold, 120))
         success = True

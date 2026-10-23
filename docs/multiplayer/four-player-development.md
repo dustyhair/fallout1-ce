@@ -191,6 +191,16 @@ simulates the interrupted publication from a complete backup set; it does not
 kill a writer or test power-loss durability. It verifies every prior native map,
 header and sidecar byte after recovery, then rejects corrupted script ownership.
 
+A separate four-player acceptance interrupted the actual second native save.
+A private stdio interceptor stopped only the isolated host executable after its
+real `fopen` truncated `SAVE.DAT` to zero bytes. The external watcher checked
+`SIGSTOP`, the published rollback record and exact writer-created backups before
+sending `SIGKILL` to that PID. A fresh uninstrumented four-player load restored
+every prior native file and sidecar byte, player state, actor/token identities
+and real STIMPACK script bindings. All guest rule counters stayed zero. This
+checks abrupt process termination, not power-loss durability. The permanent
+driver's `--interrupt-load` controls still simulate the interrupted files.
+
 Fresh three- and four-player travel/save/load waves now retain an actual installed
 STIMPACK program on a nested guest item. They check the loaded program, exact
 local variables, script owner and native object ID, plus every restored human's
@@ -295,6 +305,12 @@ and zero guest scripts, attacks or RNG, then passed 27 of 50 pairs plus the core
 gate before the user's wrap-up request stopped the run. The remaining 23 cases
 were not run on that corrected remote candidate.
 
+On October 23, the corrected source checkpoint `2a6c50d` completed all 50
+native pairs and the core gate on the isolated GCC 13.3.0 Linux host. Both
+town directions, queued world-map travel, reconnect combat and all rest
+variants passed in 1,074 seconds. The game binary SHA-256 was
+`a3c05e24b0053077d3e5e2516936aadfe3a99f3e5e249670c21bfb0f3980c3eb`.
+
 The final October 22 build passes all 17 CTest checks and all 23 Python tool
 checks. Targeted host-led town, guest-led town and queued world-map travel
 checks also pass with matching native digests.
@@ -345,9 +361,16 @@ preserving their full input limits. The actual-function regression covers
 64/94-character input, backspace, cancellation, clipped drawing, narrow screens,
 and clean failure below the button layout's minimum width.
 
-These checks compare ordinary actor positions and local inventory totals.
-They do not claim full-state digest convergence, guest rule-probe coverage,
-or completed campaign combat/dialogue acceptance. Successful isolated profiles
+Optional `--combat` equips the four real starting pistols through public
+commands and uses player 4's native `A` key to start combat. Each player fires
+at an installed cave rat, spends one real round and five AP, then advances the
+native turn with Space. All four journals agree on the resulting turn owner,
+revision, and human HP/AP. This is a bounded native round without helper setup;
+it does not claim encounter victory or completed campaign combat acceptance.
+
+These checks compare ordinary actor positions, local inventory totals and
+combat turns. They do not claim full-state digest convergence, guest rule-probe
+coverage or completed campaign dialogue acceptance. Successful isolated profiles
 are removed by default; failures and `--keep-profiles` runs remain available.
 
 ## Remaining acceptance
