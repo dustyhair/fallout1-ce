@@ -649,6 +649,22 @@ combat validation and obstruction functions across 13 cases, including zero AP,
 aimed costs and every retained guard. Restoring only the old AP condition makes
 the control fail. The enabled build passes all 21 CTest gates.
 
+`tools/test_native_multiplayer_targeted_reentry.py BINARY CLEAN_DATA_ROOT`
+finishes an ordinary rat encounter and opens/closes its native corpse UI, then
+moves canonical player 2 next to another live rat with 0 AP left from the fight.
+The old binary's `--expect-rejection` control receives an authenticated
+InvalidAction result without spending ammunition. The fixed binary accepts the
+ordinary HUD attack, assigns the normal 6 AP turn, and spends 5 AP and exactly
+one round on the deferred shot. All four peers report the remaining 1 AP. A
+small pixel retry stops on the first real result, combat entry or ammo change;
+the runner never changes AP, NPC state or RNG.
+
+A bounded ordinary exploration run also witnessed all 20 installed entrance
+rats dead through real starting weapons, reloads, native AI and public movement,
+with all four humans alive. Its final native combat round remained active when
+the controller stopped. Full cave clearance and positive ordinary Pip-Boy rest
+consent remain open; the cave-entry cannot-rest dialog was verified.
+
 ## Remaining acceptance
 
 The initial checkpoint's travel/save collision with scenery ID 1521 is fixed by
