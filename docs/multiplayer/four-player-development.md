@@ -306,6 +306,34 @@ the replacement stream completes the fixture. Three real socket controls cover
 byte conservation, bounded queues/backpressure, half-close, forced reset,
 subsequent reconnect and complete worker/socket cleanup.
 
+## Ordinary native UI acceptance, October 23
+
+`tools/test_native_multiplayer_interactive_roster.py BINARY CLEAN_DATA_ROOT
+--trade --chat --movement` launches four ordinary sessions without a smoke flag
+or host gameplay setup helper. It enters New Game and Take Character through
+native key input, completes the real character lobby, and starts the normal
+V13 entrance map. The driver maps process directories to their authenticated
+player IDs rather than assuming concurrent admissions preserve launch order.
+
+At 640×480, player 3 starts a trade with player 4 through the public command;
+both enter real `O` offer prompts using typed text and confirm with `C`.
+Partial starting stimpak stacks transfer only after both confirmations,
+conserve all eight items, and leave players 1 and 2 unchanged. A full 64-character
+message entered through player 4's native chat prompt reaches all four journals.
+Mouse clicks also move each of the four actors, with matching replicated tiles.
+
+This exposed a production prompt-size defect: the 94-character offer field
+requested a window wider than 640 pixels, so `O` silently failed to open it.
+GNW string prompts now fit the screen and scroll the visible input tail while
+preserving their full input limits. The actual-function regression covers
+64/94-character input, backspace, cancellation, clipped drawing, narrow screens,
+and clean failure below the button layout's minimum width.
+
+These checks compare ordinary actor positions and local inventory totals.
+They do not claim full-state digest convergence, guest rule-probe coverage,
+or completed campaign combat/dialogue acceptance. Successful isolated profiles
+are removed by default; failures and `--keep-profiles` runs remain available.
+
 ## Remaining acceptance
 
 The initial checkpoint's travel/save collision with scenery ID 1521 is fixed by

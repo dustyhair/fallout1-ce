@@ -546,6 +546,13 @@ int win_get_str(char* dest, int length, const char* title, int x, int y, bool (*
     if (windowWidth < 160) {
         windowWidth = 160;
     }
+    // Input capacity is independent of the physical field width. Large
+    // multiplayer/chat limits must still open at the native 640px resolution.
+    int screenWidth = rectGetWidth(&scr_size);
+    if (screenWidth < 160) {
+        return -1;
+    }
+    windowWidth = std::min(windowWidth, screenWidth);
 
     int windowHeight = 5 * text_height() + 16;
 
@@ -563,7 +570,7 @@ int win_get_str(char* dest, int length, const char* title, int x, int y, bool (*
         text_height() + 2,
         windowWidth,
         colorTable[GNW_wcolor[0]]);
-    text_to_buf(windowBuffer + windowWidth * 8 + 8, title, windowWidth, windowWidth, colorTable[GNW_wcolor[4]]);
+    text_to_buf(windowBuffer + windowWidth * 8 + 8, title, windowWidth - 16, windowWidth, colorTable[GNW_wcolor[4]]);
 
     draw_shaded_box(windowBuffer,
         windowWidth,
@@ -1060,6 +1067,10 @@ int win_input_str(int win, char* dest, int maxLength, int x, int y, int textColo
 {
     struct InputScope { InputScope() { ++stringInputDepth; } ~InputScope() { --stringInputDepth; } } inputScope;
     Window* window = GNW_find(win);
+    if (window == nullptr || x < 0 || y < 0 || window->width - x - 16 <= 0
+        || text_height() <= 0 || text_height() > window->height - y) {
+        return -1;
+    }
     unsigned char* buffer = window->buffer + window->width * y + x;
 
     int cursorPos = strlen(dest);
@@ -1067,16 +1078,20 @@ int win_input_str(int win, char* dest, int maxLength, int x, int y, int textColo
     dest[cursorPos + 1] = '\0';
 
     int lineHeight = text_height();
-    int stringWidth = text_width(dest);
-    buf_fill(buffer, stringWidth, lineHeight, window->width, backgroundColor);
-    text_to_buf(buffer, dest, stringWidth, window->width, textColor);
-
+    int fieldWidth = window->width - x - 16;
     Rect dirtyRect;
     dirtyRect.ulx = window->rect.ulx + x;
     dirtyRect.uly = window->rect.uly + y;
-    dirtyRect.lrx = dirtyRect.ulx + stringWidth;
-    dirtyRect.lry = dirtyRect.uly + lineHeight;
-    GNW_win_refresh(window, &dirtyRect, NULL);
+    dirtyRect.lrx = dirtyRect.ulx + fieldWidth - 1;
+    dirtyRect.lry = dirtyRect.uly + lineHeight - 1;
+    auto drawInput = [&]() {
+        const char* visible = dest;
+        while (*visible != '\0' && text_width(visible) > fieldWidth) ++visible;
+        buf_fill(buffer, fieldWidth, lineHeight, window->width, backgroundColor);
+        text_to_buf(buffer, visible, fieldWidth, window->width, textColor);
+        GNW_win_refresh(window, &dirtyRect, NULL);
+    };
+    drawInput();
 
     // NOTE: This loop is slightly different compared to other input handling
     // loops. Cursor position is managed inside an incrementing loop. Cursor is
@@ -1098,17 +1113,7 @@ int win_input_str(int win, char* dest, int maxLength, int x, int y, int textColo
 
             if (keyCode == KEY_BACKSPACE) {
                 if (cursorPos > 0) {
-                    stringWidth = text_width(dest);
-
                     if (isFirstKey) {
-                        buf_fill(buffer, stringWidth, lineHeight, window->width, backgroundColor);
-
-                        dirtyRect.ulx = window->rect.ulx + x;
-                        dirtyRect.uly = window->rect.uly + y;
-                        dirtyRect.lrx = dirtyRect.ulx + stringWidth;
-                        dirtyRect.lry = dirtyRect.uly + lineHeight;
-                        GNW_win_refresh(window, &dirtyRect, NULL);
-
                         dest[0] = '_';
                         dest[1] = '\0';
                         cursorPos = 1;
@@ -1117,14 +1122,7 @@ int win_input_str(int win, char* dest, int maxLength, int x, int y, int textColo
                         dest[cursorPos - 1] = '_';
                     }
 
-                    buf_fill(buffer, stringWidth, lineHeight, window->width, backgroundColor);
-                    text_to_buf(buffer, dest, stringWidth, window->width, textColor);
-
-                    dirtyRect.ulx = window->rect.ulx + x;
-                    dirtyRect.uly = window->rect.uly + y;
-                    dirtyRect.lrx = dirtyRect.ulx + stringWidth;
-                    dirtyRect.lry = dirtyRect.uly + lineHeight;
-                    GNW_win_refresh(window, &dirtyRect, NULL);
+                    drawInput();
 
                     dest[cursorPos] = '\0';
                     cursorPos -= 2;
@@ -1144,15 +1142,7 @@ int win_input_str(int win, char* dest, int maxLength, int x, int y, int textColo
                         dest[cursorPos + 1] = '_';
                         dest[cursorPos + 2] = '\0';
 
-                        int stringWidth = text_width(dest);
-                        buf_fill(buffer, stringWidth, lineHeight, window->width, backgroundColor);
-                        text_to_buf(buffer, dest, stringWidth, window->width, textColor);
-
-                        dirtyRect.ulx = window->rect.ulx + x;
-                        dirtyRect.uly = window->rect.uly + y;
-                        dirtyRect.lrx = dirtyRect.ulx + stringWidth;
-                        dirtyRect.lry = dirtyRect.uly + lineHeight;
-                        GNW_win_refresh(window, &dirtyRect, NULL);
+                        drawInput();
 
                         isFirstKey = false;
                     } else {

@@ -190,6 +190,13 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         target_compile_options(fallout-native-party-local-leader-test PRIVATE -ffunction-sections -fdata-sections)
         target_link_options(fallout-native-party-local-leader-test PRIVATE -Wl,--gc-sections)
         add_test(NAME native-party-local-leader COMMAND fallout-native-party-local-leader-test)
+
+        add_executable(fallout-native-string-prompt-test tests/native_string_prompt_test.cc)
+        target_include_directories(fallout-native-string-prompt-test PRIVATE src)
+        target_link_libraries(fallout-native-string-prompt-test PRIVATE SDL2::SDL2)
+        target_compile_options(fallout-native-string-prompt-test PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+        target_link_options(fallout-native-string-prompt-test PRIVATE -Wl,--gc-sections)
+        add_test(NAME native-string-prompt COMMAND fallout-native-string-prompt-test)
     endif()
 
     if(FALLOUT_ENABLE_MULTIPLAYER)
