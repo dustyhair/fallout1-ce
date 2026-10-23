@@ -204,6 +204,36 @@ def find_native_item_script_record(data, script_id, object_id):
     return matches
 
 
+def stage_interrupted_publication(saved, mode):
+    """Simulate a stopped native publication after its durable rollback record.
+
+    This modifies only a newly generated fixture slot. The native loader must
+    restore every prior file from this backup set before examining SAVE.DAT.
+    """
+    slot = saved['path'].parent
+    native = [path for path in slot.iterdir() if path.name.upper() == 'SAVE.DAT']
+    maps = [path for path in slot.iterdir() if path.suffix.upper() == '.SAV']
+    if len(native) != 1 or not maps or (slot / 'SAVE.RBK').exists():
+        raise RuntimeError('interrupted publication requires a complete committed native fixture')
+    paths = native + maps + [saved['path']]
+    originals = {path: path.read_bytes() for path in paths}
+    backups = {path.with_suffix('.BAK') for path in native + maps}
+    if len(backups) != len(native) + len(maps):
+        raise RuntimeError('native fixture backup names collide')
+    for path in native + maps:
+        shutil.copy2(path, path.with_suffix('.BAK'))
+    shutil.copy2(saved['path'], slot / 'MULTI.RSV')
+    (slot / 'SAVE.RBT').write_text(f'FALLOUT-ROLLBACK-2 {len(maps)} 1\n')
+    (slot / 'SAVE.RBT').replace(slot / 'SAVE.RBK')
+    if mode == 'missing':
+        native[0].unlink()
+    elif mode == 'truncated':
+        native[0].write_bytes(b'X')
+    else:
+        raise ValueError(f'unknown interrupted publication mode: {mode}')
+    return originals
+
+
 def probe_corrupt_item_script(profiles, port, saved, record):
     matches = []
     for path in saved['path'].parent.iterdir():
@@ -279,7 +309,7 @@ def saved_player_states(text, stage, players):
     return states
 
 
-def run_wave(profiles, port, wave, travel, real_item_script=False):
+def run_wave(profiles, port, wave, travel, real_item_script=False, roundtrip=False):
     players = len(profiles)
     processes = []
     env = dict(os.environ, TMPDIR='/var/tmp', SDL_AUDIODRIVER='dummy', SDL_RENDER_DRIVER='software')
@@ -317,6 +347,8 @@ def run_wave(profiles, port, wave, travel, real_item_script=False):
                 command.append('--multiplayer-smoke-roster-save')
                 if travel:
                     command.append('--multiplayer-smoke-roster-travel')
+                if roundtrip:
+                    command.append('--multiplayer-smoke-roster-roundtrip')
             else:
                 command.append('--multiplayer-smoke-roster-saved-slot=0')
             with (profile / f'{wave}.log').open('w') as output:
@@ -390,6 +422,16 @@ def run_wave(profiles, port, wave, travel, real_item_script=False):
                               'real_item_script_program' if real_item_script else 'synthetic_script_metadata'):
                     if traveled.get(field) != '1':
                         raise RuntimeError(f'native travel fixture omitted {field} proof: {traveled}')
+                if roundtrip:
+                    returned = marker_fields(log(profiles[0]), 'NATIVE_ROSTER_WORLD_PASS stage=map-roundtrip')
+                    if returned.get('legs') != '2' or returned.get('origin') != returned.get('map'):
+                        raise RuntimeError(f'native saved-map revisit did not return to its origin: {returned}')
+                    for field in ('actor_ids_preserved', 'inventory_preserved', 'remote_timers_preserved',
+                                  'native_ids_unique', 'native_actor_scripts_bound',
+                                  'nested_script_owner_preserved', 'nested_script_locals_preserved',
+                                  'real_item_script_program' if real_item_script else 'synthetic_script_metadata'):
+                        if returned.get(field) != '1':
+                            raise RuntimeError(f'native saved-map revisit omitted {field} proof: {returned}')
         if wave == 'load' and real_item_script:
             script = marker_fields(log(profiles[0]), 'NATIVE_ROSTER_REAL_ITEM_SCRIPT_PASS stage=loaded')
             if script.get('player') != str(players) or any(script.get(field) != '1' for field in (
@@ -421,6 +463,10 @@ def main():
     parser.add_argument('--players', type=int, choices=(3, 4), default=4)
     parser.add_argument('--port', type=int, default=64620)
     parser.add_argument('--travel', action='store_true')
+    parser.add_argument('--roundtrip', action='store_true',
+                        help='revisit the native origin before saving; implies --travel')
+    parser.add_argument('--interrupt-load', choices=('missing', 'truncated'),
+                        help='simulate interrupted publication before fresh load with missing/truncated SAVE.DAT')
     parser.add_argument('--real-item-script', action='store_true',
                         help='retain the stock STIMPACK program on the nested travel item across save/load')
     parser.add_argument('--load-profile-root', type=pathlib.Path,
@@ -428,8 +474,11 @@ def main():
     parser.add_argument('--keep-profiles', action='store_true',
                         help='keep generated game copies after success; failures and --load-profile-root are always retained')
     args = parser.parse_args()
+    args.travel = args.travel or args.roundtrip
     if args.real_item_script and not args.travel:
         parser.error('--real-item-script requires --travel')
+    if args.interrupt_load and args.load_profile_root is not None:
+        parser.error('--interrupt-load requires newly generated fixture profiles')
     if not 1024 <= args.port <= (65533 if args.real_item_script else 65534):
         parser.error('port must leave room for each session port between 1024 and 65535')
     if not args.binary.is_file():
@@ -443,7 +492,7 @@ def main():
     print(root, flush=True)
     if args.load_profile_root is None:
         profiles = prepare_profiles(root, args.binary.resolve(), args.data_root.resolve(), args.players)
-        save_digest, saved_states = run_wave(profiles, args.port, 'save', args.travel, args.real_item_script)
+        save_digest, saved_states = run_wave(profiles, args.port, 'save', args.travel, args.real_item_script, args.roundtrip)
         load_port = args.port + 1
     else:
         profiles = [root / f'player-{player_id}' for player_id in range(1, args.players + 1)]
@@ -469,7 +518,15 @@ def main():
           f'path={saved["path"]}', flush=True)
     if args.real_item_script and nested_medicine[0]['sid'] == -1:
         raise RuntimeError('real item script was omitted from the saved native tree')
+    interrupted_files = stage_interrupted_publication(saved, args.interrupt_load) if args.interrupt_load else None
     load_digest, loaded_states = run_wave(profiles, load_port, 'load', False, args.real_item_script)
+    if interrupted_files is not None:
+        if (any(path.read_bytes() != content for path, content in interrupted_files.items())
+                or (saved['path'].parent / 'SAVE.RBK').exists()
+                or (saved['path'].parent / 'MULTI.RSV').exists()):
+            raise RuntimeError('native interruption recovery did not restore the complete prior publication')
+        print(f'NATIVE_MULTIPLAYER_ROSTER_INTERRUPT_RECOVERY_PASS players={args.players} '
+              f'mode={args.interrupt_load} native_files_restored=1 sidecar_restored=1 rollback_record_removed=1', flush=True)
     for player_id in range(2, args.players + 1):
         if saved_states[player_id] != loaded_states[player_id]:
             raise RuntimeError(f'player {player_id} native inventory/health/timer changed across save/load: '

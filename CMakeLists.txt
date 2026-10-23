@@ -237,6 +237,12 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         endif()
 
         if(Python3_Interpreter_FOUND AND UNIX AND NOT APPLE AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+            add_test(NAME native-save-entry-recovery
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_save_entry_recovery.py"
+                    "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(native-save-entry-recovery PROPERTIES TIMEOUT 420)
+
             add_test(NAME native-map-exit-preflight
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_map_exit_preflight.py"

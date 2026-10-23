@@ -179,6 +179,18 @@ exact timer deadlines. Native SAVE.DAT and sidecar hashes are checked, and loadi
 leaves published sidecar bytes unchanged. Fresh two-player disk/reconnect
 recovery also passes after the allocator correction.
 
+Multiplayer recovery availability and direct slot loading now restore a pending
+publication before checking its native header or sidecar. Previously a missing
+or truncated `SAVE.DAT` prevented those entrypoints from reaching rollback.
+The native entrypoint regression covers eight healthy, interrupted, blocked and
+malformed-record controls, including retry with retained backups. Its deliberate
+four-byte header checks ordering and rejection without loading a game. Separate
+four-player runs revisit the origin map, save actual STIMPACK scripts and load
+through missing and truncated native headers in fresh processes. The driver
+simulates the interrupted publication from a complete backup set; it does not
+kill a writer or test power-loss durability. It verifies every prior native map,
+header and sidecar byte after recovery, then rejects corrupted script ownership.
+
 Fresh three- and four-player travel/save/load waves now retain an actual installed
 STIMPACK program on a nested guest item. They check the loaded program, exact
 local variables, script owner and native object ID, plus every restored human's
@@ -244,6 +256,10 @@ python3 tools/test_native_multiplayer_roster.py \
 python3 tools/test_native_multiplayer_roster_save.py \
   build-four-player/fallout-ce /path/to/isolated-fallout-data \
   --players 4 --travel --real-item-script
+python3 tools/test_native_multiplayer_roster_save.py \
+  build-four-player/fallout-ce /path/to/isolated-fallout-data \
+  --players 4 --roundtrip --real-item-script --interrupt-load missing
+# Repeat with --interrupt-load truncated for the other native-header control.
 FALLOUT_NATIVE_ROSTER_REAL_ITEM_SCRIPT=1 \
   python3 tools/test_native_multiplayer_roster.py \
   build-four-player/fallout-ce /path/to/isolated-fallout-data \

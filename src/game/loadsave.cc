@@ -3473,10 +3473,13 @@ bool MultiplayerRecoverySaveExists()
 
     bool priorRecovery = recovery_slot_active;
     recovery_slot_active = true;
+    // A process can stop after truncating SAVE.DAT but before publishing its
+    // matching metadata. Recover the prior checkpoint before checking either.
+    bool recovered = RecoverPendingSaveRollback();
     char relativePath[COMPAT_MAX_PATH];
     MultiplayerSidecarPath(relativePath, "MULTI.DAT", true);
     std::vector<std::uint8_t> bytes;
-    bool present = ReadSaveFile(relativePath,
+    bool present = recovered && ReadSaveFile(relativePath,
                        multiplayer::kMultiplayerSaveMaximumSize, bytes);
     multiplayer::MultiplayerSaveDecodeResult decoded;
     std::uint64_t digest = 0;
@@ -3721,9 +3724,13 @@ static bool LoadMultiplayerGameFromDirectory(bool recovery, int slot)
     suppress_load_confirmation = true;
     slot_cursor = slot;
 
+    // Direct multiplayer entry bypasses GetSlotList, which normally performs
+    // this recovery before reading the header of an interrupted native save.
+    bool recovered = RecoverPendingSaveRollback();
+    if (!recovered) fprintf(stderr, "Multiplayer pending save rollback could not be recovered.\n");
     SaveDirectoryPath(gmpath, true, true);
     strcat(gmpath, "SAVE.DAT");
-    flptr = db_fopen(gmpath, "rb");
+    flptr = recovered ? db_fopen(gmpath, "rb") : nullptr;
     int headerResult = flptr != nullptr ? LoadHeader(slot_cursor) : -1;
     bool loaded = flptr != nullptr && headerResult == 0;
     if (!loaded) fprintf(stderr, "Multiplayer native save header failed: file=%s opened=%d header=%d.\n",
