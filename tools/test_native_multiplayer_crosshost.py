@@ -147,6 +147,8 @@ def main():
                            combat=args.combat, rest=args.rest, trade=args.trade,
                            rewards=args.rewards, encounter=args.encounter,
                            companions=args.companions, dialogue=args.dialogue, loot=args.loot)
+        if 'MULTIPLAYER: ALL PLAYERS READY' not in (root / 'player-1/game.log').read_text(errors='replace'):
+            raise RuntimeError('cross-host authority did not release the initial native world readiness barrier')
         remote_log = (root / 'player-4/game.log').read_text(errors='replace')
         proofs = re.findall(r'MULTIPLAYER_ROSTER_SMOKE_PASS[^\n]*', remote_log)
         proof = dict(re.findall(r'(\w+)=(\d+)', proofs[-1]))
@@ -155,6 +157,7 @@ def main():
         print('NATIVE_MULTIPLAYER_CROSSHOST_PASS ' + json.dumps({
             'players': 4, 'local_processes': 3, 'remote_processes': 1,
             'remote_player': 4, 'travel': args.travel, 'reconnect': args.reconnect,
+            'initial_world_ready': True,
             'combat': args.combat, 'rest': args.rest, 'trade': args.trade,
             'rewards': args.rewards, 'encounter': args.encounter,
             'companions': args.companions, 'dialogue': args.dialogue, 'loot': args.loot,

@@ -92,6 +92,7 @@ std::size_t configuredPlayers = 2;
 bool rosterPregameStarted = false;
 bool rosterGameplayStarted = false;
 bool smokeNativeRoster = false;
+bool smokeRosterHostReleased = false;
 bool smokeNativeRosterTravel = false;
 bool smokeNativeRosterRoundTrip = false;
 unsigned smokeRosterWorldMapProposer = 0;
@@ -948,6 +949,12 @@ void presentGameChatMessage(const LobbyChatMessage& message, const char* directi
 void presentPendingGameChatMessages()
 {
     while (std::optional<LobbyChatMessage> message = lobby.takeChatMessage()) {
+        if (smokeTestEnabled && smokeNativeRoster && configuredPlayers > 2
+            && launchOptions.mode == NetworkLaunchMode::Join
+            && message->playerId == kHostPlayerId
+            && message->text == "All players are ready. The shared game is starting.") {
+            smokeRosterHostReleased = true;
+        }
         if (smokeRosterWorldMapProposer != 0) {
             unsigned leg = 0;
             int map = -1;
@@ -3232,6 +3239,7 @@ void networkRuntimeBackgroundProcess()
 
 bool startConfiguredRuntime()
 {
+    smokeRosterHostReleased = false;
     std::uint64_t digest = compatibilityDigest();
     if (digest == 0) {
         setStatus("MULTIPLAYER CONNECTION FAILED: COULD NOT FINGERPRINT GAME DATA");
@@ -3304,6 +3312,7 @@ void networkRuntimeRequestCombatTurnCheckpoint()
 
 bool networkRuntimeConfigure(int argc, char** argv)
 {
+    smokeRosterHostReleased = false;
     initialHostWorldWaiting = initialSetupAnimationDrain = initialHostCanceled = false;
     initialWorldCheckpoint.reset();
     if (agentStartupProbe.liveProbeActive) engineExecutionProbeEnd();
@@ -7367,7 +7376,8 @@ static bool runNativeRosterSmoke()
                     networkRuntimePresentedPlayerId().value, configuredPlayers, map_data.field_34);
             }
         }
-        if (entered && !initialized && (launchOptions.mode == NetworkLaunchMode::Host || replicaWorldReady)) {
+        if (entered && !initialized && (launchOptions.mode == NetworkLaunchMode::Host
+                || (replicaWorldReady && smokeRosterHostReleased))) {
             object_animate();
             WorldSnapshot ready;
             if (networkWorldCaptureSnapshot({}, ready)) {
@@ -9736,7 +9746,10 @@ static bool waitForInitialRosterWorld()
     }
     const auto setupDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     bool drainedAnimation = false;
+    bool cancelAfterSetup = false;
     for (;;) {
+        if (std::chrono::steady_clock::now() >= setupDeadline || networkRuntimeFailed()
+            || game_user_wants_to_quit != 0 || networkWorldPartyDefeated()) return false;
         // Completed native map-entry effects precede this initial full state.
         while (auto event = networkWorldTakeDeferredEvent())
             if (!lobby.publishDeferredEvent(std::move(*event))) return false;
@@ -9752,11 +9765,21 @@ static bool waitForInitialRosterWorld()
         object_animate();
         initialSetupAnimationDrain = false;
         drainedAnimation = true;
-        if (get_input() == KEY_ESCAPE) return false;
+        if (get_input() == KEY_ESCAPE) {
+            cancelAfterSetup = true;
+            setStatus("Canceling startup after the setup animation finishes.");
+            draw();
+        }
         renderPresent();
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
     if (drainedAnimation) std::fprintf(stderr, "NATIVE_STARTUP_BUSY_DRAIN_PASS strict_checkpoint=1 clock_held=1\n");
+    // Keep the existing strict Ending handshake usable when Escape arrives
+    // during a finite map-entry animation. No gameplay is released first.
+    if (cancelAfterSetup) {
+        setStatus("MULTIPLAYER START CANCELED: INITIAL SETUP FINISHED");
+        return false;
+    }
     lobby.sendChatMessage("Waiting for all players to load. Host can press Esc to cancel.");
     nextAuthoritativeState = {};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(180);
@@ -11066,6 +11089,7 @@ bool networkRuntimeHandleLocalMoneyDrop(Object* source, Object* item, std::uint3
 
 void networkRuntimeLeaveWorld()
 {
+    smokeRosterHostReleased = false;
     initialHostWorldWaiting = initialSetupAnimationDrain = initialHostCanceled = false;
     initialWorldCheckpoint.reset();
     if (agentStartupProbe.liveProbeActive) engineExecutionProbeEnd();
@@ -11087,6 +11111,7 @@ void networkRuntimeLeaveWorld()
 
 void networkRuntimeStop()
 {
+    smokeRosterHostReleased = false;
     initialHostWorldWaiting = initialSetupAnimationDrain = initialHostCanceled = false;
     initialWorldCheckpoint.reset();
     if (agentStartupProbe.liveProbeActive) engineExecutionProbeEnd();

@@ -37,7 +37,7 @@ def inventory_signature(state):
                   for item in state['local_inventory'])
 
 
-def cancel_and_retry(session, mapping, late):
+def cancel_and_retry(session, mapping, late, early_busy=False):
     host = mapping[1]
     before_session = latest_probe(session, host)['session']
     before_exit = {p: sum(e.get('event') == 'world_exit' for e in session.events(p)) for p in session.processes}
@@ -45,14 +45,39 @@ def cancel_and_retry(session, mapping, late):
         return {str(p.relative_to(session.root)): hashlib.sha256(p.read_bytes()).hexdigest()
                 for p in session.root.rglob('*') if p.is_file() and 'SAVEGAME' in [part.upper() for part in p.parts]}
     before_saves = saved_files()
-    session.wait(lambda: latest_probe(session, host).get('startup_waiting') == 1 and
-                 any(latest_probe(session, p).get('replica_ready') for p in session.processes if p not in (host, late)),
-                 'stable cancel checkpoint with one guest still in intro')
+    if early_busy:
+        for _ in range(30):
+            if 'Preparing the initial multiplayer checkpoint.' in session.log(host):
+                break
+            session.input(host, 'key space')
+            time.sleep(0.03)
+        session.wait(lambda: 'Preparing the initial multiplayer checkpoint.' in session.log(host),
+                     'host begins strict busy checkpoint preparation')
+        if 'NATIVE_STARTUP_BUSY_DRAIN_PASS' in session.log(host):
+            raise RuntimeError('busy animation finished before the immediate Escape control')
+        if any(session.state(p) for p in session.processes if p != host):
+            raise RuntimeError('early Busy cancel requires all peers still in intro')
+    else:
+        session.wait(lambda: latest_probe(session, host).get('startup_waiting') == 1 and
+                     any(latest_probe(session, p).get('replica_ready') for p in session.processes if p not in (host, late)),
+                     'stable cancel checkpoint with one guest still in intro')
+    entered = {p: session.state(p) is not None for p in session.processes}
     session.input(host, 'key escape')
-    session.wait(lambda: all((sum(e.get('event') == 'world_exit' for e in session.events(p)) > before_exit[p])
-                            if p != late else (session.state(p) is None and 'MULTIPLAYER START CANCELED BY HOST' in session.log(p)
-                                                and 'MULTIPLAYER: NOT CONNECTED' in session.log(p))
-                            for p in session.processes), 'host cancel returns entered and intro guests to menu', timeout=20)
+    def canceled(process):
+        if sum(e.get('event') == 'world_exit' for e in session.events(process)) > before_exit[process]:
+            return True
+        if entered[process]:
+            return False
+        message = 'MULTIPLAYER START CANCELED:' if process == host else 'MULTIPLAYER START CANCELED BY HOST'
+        return (session.state(process) is None and message in session.log(process)
+                and 'MULTIPLAYER: NOT CONNECTED' in session.log(process))
+    session.wait(lambda: all(canceled(p) for p in session.processes),
+                 'host cancel returns entered and intro guests to menu', timeout=20)
+    if early_busy and 'NATIVE_STARTUP_BUSY_DRAIN_PASS' not in session.log(host):
+        raise RuntimeError('early Escape did not retain strict setup drain before terminal checkpoint')
+    if early_busy and ('MULTIPLAYER: ALL PLAYERS READY' in session.log(host)
+                       or 'ending checkpoint could not capture' in session.log(host)):
+        raise RuntimeError('early Busy cancel released gameplay or failed its strict Ending capture')
     if saved_files() != before_saves:
         raise RuntimeError('canceled initial game wrote a recovery or native save')
     connection = socket.socket()
@@ -105,10 +130,10 @@ def cancel_and_retry(session, mapping, late):
         raise RuntimeError('retry retained an old initial session')
     session.verify_entry()
     return dict(cancel=True, no_save_written=True, listener_closed=True, intro_guest_exited=True,
-                same_process_retry=True, new_session=True, fresh_native_roster=True)
+                same_process_retry=True, new_session=True, fresh_native_roster=True, early_busy_cancel=early_busy)
 
 
-def run(session, late_id, timeout, early_combat=False, require_readiness=False, cancel_retry=False, full_turn=False):
+def run(session, late_id, timeout, early_combat=False, require_readiness=False, cancel_retry=False, full_turn=False, early_busy_cancel=False):
     session.start()
     session.wait(lambda: all(latest_probe(session, p).get('session', 0) and latest_probe(session, p).get('pin_valid')
                              for p in session.processes), 'authenticated startup probes')
@@ -126,6 +151,8 @@ def run(session, late_id, timeout, early_combat=False, require_readiness=False, 
     time.sleep(0.5)
     for p in session.processes:
         session.input(p, 'key t')
+    if early_busy_cancel:
+        return cancel_and_retry(session, mapping, late, early_busy=True)
     for _ in range(30):
         pending = [p for p in healthy if session.state(p) is None]
         if not pending:
@@ -342,6 +369,7 @@ def main():
     parser.add_argument('--port', type=int, default=64730)
     parser.add_argument('--late-player', type=int, choices=(2, 3, 4), default=4)
     parser.add_argument('--timeout', type=int, default=120)
+    parser.add_argument('--early-busy-cancel', action='store_true')
     parser.add_argument('--cancel-retry', action='store_true')
     parser.add_argument('--full-turn', action='store_true')
     parser.add_argument('--require-readiness', action='store_true', default=True)
@@ -354,14 +382,14 @@ def main():
     args = parser.parse_args()
     root = Path(tempfile.mkdtemp(prefix='fallout-delayed-entry-', dir='/var/tmp'))
     os.environ['FALLOUT_AGENT_STARTUP_PROBE'] = '1'
-    if args.busy_animation:
+    if args.busy_animation or args.early_busy_cancel:
         os.environ['FALLOUT_STARTUP_BUSY_TEST'] = '1'
     session = NativeSession(args.binary.resolve(), args.data_root.resolve(), args.port, root)
-    if args.cancel_retry or args.full_turn:
+    if args.cancel_retry or args.full_turn or args.early_busy_cancel:
         session.process_timeout_seconds = 260
     success = False
     try:
-        result = run(session, args.late_player, args.timeout, args.early_combat, args.require_readiness, args.cancel_retry, args.full_turn)
+        result = run(session, args.late_player, args.timeout, args.early_combat, args.require_readiness, args.cancel_retry, args.full_turn, args.early_busy_cancel)
         if args.busy_animation and 'NATIVE_STARTUP_BUSY_DRAIN_PASS' not in session.log(1):
             raise RuntimeError('busy setup animation did not reach strict checkpoint drain proof')
         result['binary_sha256'] = hashlib.sha256(args.binary.read_bytes()).hexdigest()

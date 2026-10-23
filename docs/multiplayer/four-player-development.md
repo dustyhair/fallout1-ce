@@ -163,6 +163,12 @@ credentials and certificate pins stay intact and live guest rule counters
 remain zero. `--cancel-retry` also passes: an intro guest and already-entered
 guests disconnect, no save bytes change, the old listener closes, and the same
 four processes use the ordinary menus to create a fresh session and roster.
+`--early-busy-cancel` covers Escape before the first stable checkpoint: the
+host remembers cancellation, finishes only the existing bounded setup drain,
+then publishes strict Ending without releasing gameplay. All intro guests
+exit, saves remain unchanged, and the same processes can start a fresh game.
+The earlier immediate-return path could not capture Ending while an actor was
+still busy; the native negative control reproduces that failure.
 `--expect-readiness-gap` retains the historical counterfactual mode. Assetless
 TLS controls cover independent initial ACKs and stream replacement; clock
 controls preserve restored combat and dialogue controller deadlines. These
@@ -383,6 +389,11 @@ and every rest variant. Its SHA-256 is
 This candidate precedes the later host-command sequence and early-cancellation
 follow-ups, which receive their own native controls.
 
+The October 23 startup follow-up passes all 20 enabled CTest checks and all
+eight multiplayer-disabled build checks. The animation guard test compiles the
+actual runtime, world and animation functions; ordinary hold, explicit setup
+drain, quit, defeat and capacity controls all pass.
+
 The final October 22 build passes all 17 CTest checks and all 23 Python tool
 checks. Targeted host-led town, guest-led town and queued world-map travel
 checks also pass with matching native digests.
@@ -400,6 +411,16 @@ it is not a prolonged session over an unreliable network.
 binary, data and scratch paths it requires. Build and copy clean patch data
 there first, using matching read-only game archives. The wrapper closes its
 tunnel and removes successful local and remote game copies by default.
+
+A readiness-enabled delayed run exposed a smoke-coordinator race: early guests
+queued their one-shot facing commands before the last guest applied its first
+checkpoint, so the new host gate correctly rejected them. Roster smoke guests
+now wait for the authenticated host's existing all-ready message before their
+setup and facing commands. Ordinary command rejection stays active. A slower
+last guest passes the complete four-player combined wave through a local
+150-ms-per-direction relay, including both map legs, reconnect, combat, rest,
+trade, rewards, encounter, companions, native dialogue and loot. All native
+digests agree and guest rule counters remain zero.
 
 Its optional `--relay` mode adds at least 50 ms delay in each direction,
 fragments writes to at most 4096 bytes and spaces them by at least 1 ms.
