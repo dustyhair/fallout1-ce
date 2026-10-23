@@ -156,6 +156,7 @@ struct Party {
             actor.rotation = 0;
             actor.hitPoints = 30;
             actor.fid = 0x01000000;
+            actor.name = "Saved character " + std::to_string(id);
             snapshot.actors.push_back(actor);
         }
         return snapshot;
@@ -536,36 +537,45 @@ void testPregameChatHandoff()
 
 void testTargetedCompleteSnapshotRecovery()
 {
-    Party party;
-    GameEvent equipment;
-    equipment.causedBy = CommandSequence { 1 };
-    equipment.payload = EquipmentChangedEvent { EntityId { 4 } };
-    expect(party.host.publishDeferredEvent(equipment), "native equipment effect creates snapshot-required recovery history");
-    expect(party.guest(PlayerId { 2 }).requestRecovery(EventSequence {}), "second guest requests missing native effect recovery");
-    std::optional<PeerRecoveryRequest> request;
-    expect(waitUntil([&] { party.poll(); request = party.host.takePeerRecoveryRequest(); },
-               [&] { return request.has_value(); }), "native effect recovery retains second guest attribution");
-    expect(request->playerId == PlayerId { 2 }
-            && party.host.sendRecovery(request->playerId, request->lastApplied, party.checkpoint()),
-        "host sends complete four-actor recovery snapshot only to requesting second guest");
-    std::optional<WorldSnapshot> snapshot;
-    expect(waitUntil([&] {
-        party.poll();
-        if (!snapshot) snapshot = party.guest(PlayerId { 2 }).takePeerSnapshot();
-    }, [&] { return snapshot.has_value() && !party.guest(PlayerId { 2 }).recoveryInProgress(); }),
-        "second guest receives complete native effect snapshot and recovery completion");
-    expect(snapshot->actors.size() == 4 && snapshot->lastIncludedEvent.value == 1
-            && party.guest(PlayerId { 2 }).confirmSnapshotApplied(snapshot->lastIncludedEvent),
-        "second guest confirms reconstructed four-player snapshot boundary");
-    for (std::uint32_t id = 3; id <= 4; id++)
-        expect(party.guest(PlayerId { id }).state() == NetworkLobbyState::Ready
-                && !party.guest(PlayerId { id }).takePeerSnapshot().has_value(),
-            "nonrequesting guests receive no unsolicited recovery snapshot");
-    expect(waitUntil([&] { party.poll(); }, [&] { return party.host.acknowledgedEvent(PlayerId { 2 }).value == 1; }),
-        "complete recovery snapshot advances only second guest acknowledgement cursor");
-    expect(party.host.acknowledgedEvent(PlayerId { 3 }).value == 0
-        && party.host.acknowledgedEvent(PlayerId { 4 }).value == 0,
-        "snapshot recovery never impersonates another guest acknowledgement");
+    for (std::uint32_t requester = 2; requester <= 4; ++requester) {
+        Party party;
+        const PlayerId recovering { requester };
+        GameEvent equipment;
+        equipment.causedBy = CommandSequence { 1 };
+        equipment.payload = EquipmentChangedEvent { EntityId { 4 } };
+        expect(party.host.publishDeferredEvent(equipment), "native equipment effect creates snapshot-required recovery history");
+        expect(party.guest(recovering).requestRecovery(EventSequence {}), "canonical guest requests missing native effect recovery");
+        std::optional<PeerRecoveryRequest> request;
+        expect(waitUntil([&] { party.poll(); request = party.host.takePeerRecoveryRequest(); },
+                   [&] { return request.has_value(); }), "native effect recovery retains independent guest attribution");
+        expect(request->playerId == recovering
+                && party.host.sendRecovery(request->playerId, request->lastApplied, party.checkpoint()),
+            "host sends complete named four-actor recovery only to its requesting guest");
+        std::optional<WorldSnapshot> snapshot;
+        expect(waitUntil([&] {
+            party.poll();
+            if (!snapshot) snapshot = party.guest(recovering).takePeerSnapshot();
+        }, [&] { return snapshot.has_value() && !party.guest(recovering).recoveryInProgress(); }),
+            "each of guests two, three and four receives its complete recovery checkpoint");
+        expect(snapshot->actors.size() == 4 && snapshot->lastIncludedEvent.value == 1
+                && party.guest(recovering).confirmSnapshotApplied(snapshot->lastIncludedEvent),
+            "recovering guest confirms its reconstructed four-player boundary");
+        for (const auto& actor : snapshot->actors) {
+            expect(actor.name == "Saved character " + std::to_string(actor.ownerId.value)
+                    && actor.name != character(actor.ownerId).name,
+                "TLS recovery restores saved names independently of fresh lobby choices");
+        }
+        for (std::uint32_t id = 2; id <= 4; ++id) {
+            if (id == requester) continue;
+            expect(party.guest(PlayerId { id }).state() == NetworkLobbyState::Ready
+                    && !party.guest(PlayerId { id }).takePeerSnapshot().has_value(),
+                "nonrequesting guests receive no unsolicited recovery snapshot");
+            expect(party.host.acknowledgedEvent(PlayerId { id }).value == 0,
+                "snapshot recovery never impersonates another guest acknowledgement");
+        }
+        expect(waitUntil([&] { party.poll(); }, [&] { return party.host.acknowledgedEvent(recovering).value == 1; }),
+            "complete recovery advances only the requesting guest acknowledgement cursor");
+    }
 }
 
 void testOverlappingIndependentRecoveries()

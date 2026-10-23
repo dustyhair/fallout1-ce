@@ -117,6 +117,7 @@ void networkWorldConsumeDialogueChoice();
 const DialoguePresentationEvent* networkWorldDialoguePresentation();
 const std::vector<DialogueBallot>& networkWorldDialogueBallots();
 std::string networkWorldDialoguePlayerName(PlayerId playerId);
+std::string networkWorldPlayerName(PlayerId playerId);
 void networkWorldDialogueSetConnected(PlayerId playerId, bool connected);
 void networkWorldRecordQuestActivity(int globalVar, int value);
 void networkWorldObserveWorldMapDiscoveries();

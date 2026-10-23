@@ -921,8 +921,7 @@ std::string trimmedChatText(const char* input)
 
 void presentGameChatMessage(const LobbyChatMessage& message, const char* direction)
 {
-    const CharacterCreationSheet* sheet = playerSheet(message.playerId);
-    std::string name = sheet != nullptr ? sheet->name : playerLabel(message.playerId);
+    std::string name = networkRuntimePlayerName(message.playerId);
     agentJournalWriteChat(direction, message.playerId.value, name.c_str(), message.text.c_str());
     std::array<char, 128> monitorText = {};
     std::snprintf(monitorText.data(), monitorText.size(), "%s: %s", name.c_str(), message.text.c_str());
@@ -1049,8 +1048,7 @@ AgentJournalActorState actorJournalState(PlayerId playerId, bool local)
     AgentJournalActorState state;
     state.playerId = playerId.value;
     state.local = local;
-    const CharacterCreationSheet* sheet = playerSheet(playerId);
-    state.name = sheet != nullptr ? sheet->name : playerLabel(playerId);
+    state.name = networkRuntimePlayerName(playerId);
     Object* actor = networkWorldPlayerActor(playerId);
     if (actor != nullptr) {
         if (std::optional<EntityId> entityId = networkWorldFindEntity(actor)) {
@@ -1497,7 +1495,8 @@ void reportLobbyStatus()
         const CharacterCreationSheet* host = local->playerId == kHostPlayerId ? local : peer;
         const CharacterCreationSheet* guest = local->playerId == kGuestPlayerId ? local : peer;
         if (lobby.startRequested()) {
-            setStatus("MULTIPLAYER GAME STARTED: " + host->name + " + " + guest->name);
+            setStatus("MULTIPLAYER GAME STARTED: " + networkRuntimePlayerName(host->playerId)
+                + " + " + networkRuntimePlayerName(guest->playerId));
         } else {
             setStatus("MULTIPLAYER LOBBY READY: " + host->name + " + " + guest->name);
         }
@@ -8972,6 +8971,14 @@ const CharacterCreationSheet* networkRuntimeSheet(PlayerId playerId)
 {
     if (configuredPlayers > 2 && !rosterGameplayStarted) return rosterLobby.sheet(playerId);
     return lobbyStarted ? lobby.sheet(playerId) : nullptr;
+}
+
+std::string networkRuntimePlayerName(PlayerId playerId)
+{
+    std::string name = networkWorldPlayerName(playerId);
+    if (!name.empty()) return name;
+    const auto* sheet = networkRuntimeSheet(playerId);
+    return sheet != nullptr ? sheet->name : playerLabel(playerId);
 }
 
 bool networkRuntimeConnected()

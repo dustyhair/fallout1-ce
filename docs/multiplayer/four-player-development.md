@@ -21,8 +21,10 @@ be ready before the host starts. See [hosting instructions](hosting-and-limitati
 
 Gameplay wire version is **48**, previously 47. Peers from the two-player
 checkpoint have a different compatibility manifest and are rejected before
-play. Snapshot version **26** and sidecar version **8** are unchanged; v8 already
-supports repeated player records and native object blobs. The roster pre-game
+play. Snapshot version is **27** so authoritative actor names accompany their
+builds during replication and recovery. Sidecar version **8** is unchanged and
+already supports repeated player records and native object blobs. Snapshot
+version 26 peers fail compatibility checking before play. The roster pre-game
 protocol has version **1**, with its own compatibility tag and configured count.
 
 ## Implemented boundaries
@@ -99,8 +101,8 @@ protocol has version **1**, with its own compatibility tag and configured count.
 
 ## Verification
 
-The enabled Linux build has **17 CTest gates**; the disabled configuration passes
-**7**. These include actual TLS admission, character roster exchange and gameplay
+The enabled Linux build has **20 CTest gates**; the disabled configuration passes
+**8**. These include actual TLS admission, character roster exchange and gameplay
 streams, command attribution and replay, per-peer failure/recovery, spoofed and
 unpublished acknowledgements, bounded story completion, exact save roster
 validation and detached-object failure cleanup. The detached parser and TLS
@@ -553,6 +555,25 @@ canonical ownership and native ammo data. Independent inspection decodes the
 known stock ammo prototype explicitly; unknown prototypes still fail closed.
 Reopening Bones after loading and taking again changes no inventory or actor
 state, so the emptied container persists without duplicating its contents.
+
+The save driver also accepts `--mixed-presets`. Its real character screens
+select Max Stone, Natalia, Albert and a second Natalia. This exposed a resume
+bug: saved native actors and builds were correct, but replicas and runtime chat
+labels kept the fresh lobby names. Snapshot version 27 now carries each saved
+name with its canonical actor; native replica state, dialogue, chat and roster
+labels use that authoritative identity. Names have a bounded, validated encoding
+and contribute to the actor digest. Old snapshot versions fail compatibility
+checking.
+
+The mixed-preset run with `--stock-container` passes on all four peers. It checks
+saved names and chat attribution, independent preset SPECIAL/age/gender values,
+and the native male/female avatar FIDs. A second ordinary native save after
+loading confirms all 35 base stats, actor IDs and complete remote native records,
+including inventories, against the first slot. New session credentials rotate,
+the first slot stays unchanged, Bones stays empty, and every character moves
+afterward. The matching build passes all 20 enabled CTest gates and all 8 disabled
+ones. Named snapshot round trips, malformed names, digest drift and actual TLS
+recovery have separate regression controls.
 
 These checks compare ordinary actor positions, local inventory totals and
 combat turns. They do not claim full-state digest convergence, guest rule-probe

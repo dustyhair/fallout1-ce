@@ -59,9 +59,11 @@ Current separate native drivers are:
 
 Per-player active hand is covered by the core round-trip/migration checks and
 native recovery fixture, including host left and guest right. Current formats
-are gameplay wire 47, snapshot 26, sidecar 8 and recovery wire 4. Four-actor core
-checks prove bounded actor identity and independent hand/completion encoding;
-the live lobby and transport still support two players.
+are gameplay wire 48, snapshot 27, sidecar 8 and recovery wire 4. The live
+lobby and transport support two, three or four players. Four-actor checks cover
+canonical actor identity, saved names, independent hand/completion encoding and
+authenticated recovery. See [four-player development](four-player-development.md)
+for the native acceptance coverage and remaining work.
 
 ## Pass criteria
 

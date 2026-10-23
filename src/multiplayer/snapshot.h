@@ -17,7 +17,7 @@ namespace fallout {
 namespace multiplayer {
 
 constexpr std::uint32_t kSnapshotMagic = 0x46434D53;
-constexpr std::uint16_t kSnapshotVersion = 26;
+constexpr std::uint16_t kSnapshotVersion = 27;
 constexpr std::size_t kSnapshotHeaderSize = 28;
 constexpr std::size_t kMaxSnapshotPayloadSize = 512 * 1024;
 constexpr std::size_t kMaxSnapshotActors = 16;
@@ -51,6 +51,7 @@ struct ActorSnapshot {
     CharacterBuild build;
     std::int32_t poison = 0;
     std::int32_t radiation = 0;
+    std::string name = "Player";
 };
 
 struct DoorSnapshot {

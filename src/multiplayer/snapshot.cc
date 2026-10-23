@@ -7,6 +7,7 @@
 
 #include "game/map_defs.h"
 #include "game/object_types.h"
+#include "multiplayer/character_lobby.h"
 #include "multiplayer/combat_turn_controller.h"
 
 namespace fallout {
@@ -21,7 +22,8 @@ constexpr std::size_t kCharacterBuildValueCount = SAVEABLE_STAT_COUNT * 2
     + PC_TRAIT_MAX
     + 15;
 constexpr std::size_t kCharacterBuildSnapshotSize = kCharacterBuildValueCount * sizeof(std::uint32_t);
-constexpr std::size_t kActorSnapshotSize = 76 + kCharacterBuildSnapshotSize;
+constexpr std::size_t kActorNameSnapshotSize = 1 + kCharacterNameMaxLength;
+constexpr std::size_t kActorSnapshotSize = 76 + kCharacterBuildSnapshotSize + kActorNameSnapshotSize;
 constexpr std::size_t kCritterSnapshotSize = 72;
 constexpr std::size_t kDoorSnapshotSize = 12;
 constexpr std::size_t kScenerySnapshotSize = 48;
@@ -391,6 +393,20 @@ void appendActor(std::vector<std::uint8_t>& bytes, const ActorSnapshot& actor)
     appendUint32(bytes, static_cast<std::uint32_t>(actor.build.activeHand));
     appendUint32(bytes, static_cast<std::uint32_t>(actor.poison));
     appendUint32(bytes, static_cast<std::uint32_t>(actor.radiation));
+    appendUint8(bytes, static_cast<std::uint8_t>(actor.name.size()));
+    bytes.insert(bytes.end(), actor.name.begin(), actor.name.end());
+    bytes.insert(bytes.end(), kCharacterNameMaxLength - actor.name.size(), 0);
+}
+
+bool validateActorName(const std::string& name)
+{
+    if (name.empty() || name.size() > kCharacterNameMaxLength) return false;
+    bool visible = false;
+    for (unsigned char character : name) {
+        if (character < 32 || character > 126) return false;
+        visible = visible || character > 32;
+    }
+    return visible;
 }
 
 bool validateCharacterBuild(const CharacterBuild& build)
@@ -749,7 +765,8 @@ SnapshotError validateSnapshot(const WorldSnapshot& snapshot)
         if (!entityIds.insert(actor.entityId.value).second) {
             return SnapshotError::DuplicateEntityId;
         }
-        if (!hexGridTileIsValid(actor.tile)
+        if (!validateActorName(actor.name)
+            || !hexGridTileIsValid(actor.tile)
             || actor.elevation < 0 || actor.elevation > 2
             || actor.rotation < 0 || actor.rotation > 5
             || actor.hitPoints < 0
@@ -1216,6 +1233,20 @@ SnapshotDecodeResult decodeSnapshot(const std::vector<std::uint8_t>& packet)
         readCharacterBuild(packet, offset, actor.build);
         actor.poison = static_cast<std::int32_t>(readUint32(packet, offset));
         actor.radiation = static_cast<std::int32_t>(readUint32(packet, offset));
+        const std::size_t nameLength = readUint8(packet, offset);
+        if (nameLength == 0 || nameLength > kCharacterNameMaxLength
+            || std::any_of(packet.begin() + offset + nameLength,
+                packet.begin() + offset + kCharacterNameMaxLength,
+                [](std::uint8_t byte) { return byte != 0; })) {
+            result.error = SnapshotError::InvalidActorState;
+            return result;
+        }
+        actor.name.assign(packet.begin() + offset, packet.begin() + offset + nameLength);
+        offset += kCharacterNameMaxLength;
+        if (!validateActorName(actor.name)) {
+            result.error = SnapshotError::InvalidActorState;
+            return result;
+        }
         result.snapshot.actors.push_back(actor);
     }
 

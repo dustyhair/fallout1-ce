@@ -5863,6 +5863,103 @@ void testAuthoritativeCommandProcessing()
     expect(later.entityId.value > registeredDoor.entityId.value, "world entity IDs are not reused after a reset");
 }
 
+void testSnapshotCharacterIdentity()
+{
+    const std::array<std::string, 4> names { "Max Stone", "Natalia", "Albert", "Natalia" };
+    for (std::uint32_t count = 2; count <= 4; ++count) {
+        auto authoritative = sampleSnapshot();
+        for (std::uint32_t id = 3; id <= count; ++id) {
+            auto actor = authoritative.actors.front();
+            actor.entityId = EntityId { id };
+            actor.ownerId = PlayerId { id };
+            authoritative.actors.push_back(actor);
+        }
+        for (auto& actor : authoritative.actors) actor.name = names[actor.ownerId.value - 1];
+        Packet packet;
+        expect(encodeSnapshot(authoritative, packet) == SnapshotError::None,
+            "saved character names encode for two, three, and four players");
+        auto decoded = decodeSnapshot(packet);
+        expect(decoded && decoded.snapshot.actors.size() == count,
+            "complete named roster decodes at each supported player count");
+        for (const auto& actor : decoded.snapshot.actors) {
+            expect(actor.name == names[actor.ownerId.value - 1],
+                "snapshot keeps saved names with their canonical owner even when names repeat");
+        }
+        auto drifted = authoritative;
+        for (auto& actor : drifted.actors) actor.name = "Fresh lobby choice";
+        auto expectedDigest = computeSnapshotDigest(authoritative);
+        auto driftedDigest = computeSnapshotDigest(drifted);
+        expect(expectedDigest && driftedDigest
+                && firstDivergentSection(expectedDigest.digest, driftedDigest.digest) == SnapshotSection::Actors,
+            "character-name drift changes the actor and overall digests");
+        SnapshotReplica replica;
+        expect(replica.apply(drifted) == SnapshotError::None
+                && replica.apply(decoded.snapshot) == SnapshotError::None
+                && replica.digest().digest == expectedDigest.digest,
+            "recovery replaces stale lobby names with the complete authoritative named roster");
+    }
+
+    auto snapshot = sampleSnapshot();
+    snapshot.actors[0].name = std::string(kCharacterNameMaxLength, 'N');
+    Packet packet;
+    expect(encodeSnapshot(snapshot, packet) == SnapshotError::None,
+        "maximum-length visible character name fits the fixed actor record");
+    auto decoded = decodeSnapshot(packet);
+    expect(decoded && decoded.snapshot.actors[1].name == snapshot.actors[0].name,
+        "all 31 name bytes survive canonical wire ordering");
+    for (const auto& invalid : std::vector<std::string> { "", "   ", std::string(32, 'N'),
+             "Bad\nName", std::string("Bad\0Name", 8), std::string(1, '\x7f'), std::string(1, '\x80') }) {
+        snapshot.actors[0].name = invalid;
+        Packet rejected { 1, 2, 3 };
+        expect(encodeSnapshot(snapshot, rejected) == SnapshotError::InvalidActorState && rejected.empty()
+                && !computeSnapshotDigest(snapshot),
+            "invalid character names cannot encode or produce a trusted digest");
+    }
+    snapshot = sampleSnapshot();
+    snapshot.actors[0].name = "Natalia";
+    snapshot.actors[1].name = "Max Stone";
+    expect(encodeSnapshot(snapshot, packet) == SnapshotError::None, "name mutation fixture encodes");
+    constexpr std::size_t buildWords = SAVEABLE_STAT_COUNT * 2 + SKILL_COUNT + PERK_COUNT
+        + NUM_TAGGED_SKILLS + PC_TRAIT_MAX + 15;
+    constexpr std::size_t nameOffset = kSnapshotHeaderSize + 52 + 76 + buildWords * 4;
+    auto checksum = [](Packet& bytes) {
+        std::uint64_t digest = 14695981039346656037ULL;
+        for (std::size_t index = 20; index < bytes.size(); ++index) {
+            digest ^= bytes[index];
+            digest *= 1099511628211ULL;
+        }
+        for (int byte = 0; byte < 8; ++byte) bytes[12 + byte] = static_cast<std::uint8_t>(digest >> (56 - 8 * byte));
+    };
+    for (std::uint8_t length : { 0, 32, 255 }) {
+        auto malformed = packet;
+        malformed[nameOffset] = length;
+        checksum(malformed);
+        expect(decodeSnapshot(malformed).error == SnapshotError::InvalidActorState,
+            "checksum-valid name lengths outside one through 31 are rejected");
+    }
+    for (std::uint8_t character : { 0, 31, 127, 128 }) {
+        auto malformed = packet;
+        malformed[nameOffset + 1] = character;
+        checksum(malformed);
+        expect(decodeSnapshot(malformed).error == SnapshotError::InvalidActorState,
+            "checksum-valid character names reject embedded NUL, controls and non-ASCII bytes");
+    }
+    auto spaces = packet;
+    std::fill(spaces.begin() + nameOffset + 1, spaces.begin() + nameOffset + 1 + spaces[nameOffset], ' ');
+    checksum(spaces);
+    expect(decodeSnapshot(spaces).error == SnapshotError::InvalidActorState,
+        "checksum-valid all-space character name is rejected");
+    auto padding = packet;
+    padding[nameOffset + 31] = 'X';
+    checksum(padding);
+    expect(decodeSnapshot(padding).error == SnapshotError::InvalidActorState,
+        "checksum-valid nonzero unused name padding is rejected");
+    auto previousVersion = packet;
+    previousVersion[5] = 26;
+    expect(decodeSnapshot(previousVersion).error == SnapshotError::UnsupportedVersion,
+        "pre-name snapshots cannot silently erase saved character identity");
+}
+
 void testSnapshotRoundTripAndRecovery()
 {
     WorldSnapshot authoritative = sampleSnapshot();
@@ -5878,7 +5975,7 @@ void testSnapshotRoundTripAndRecovery()
                                                         + PC_TRAIT_MAX
                                                         + 15)
         * sizeof(std::uint32_t);
-    expect(packet.size() == kSnapshotHeaderSize + 52 + 2 * (76 + characterBuildWireSize) + 72 + 12 + 48 + 2 * 56 + 6 * 4 + 2 * 36 + 31 * 29 + 15 * 7 + 6 * 4 + 20 + 14 * 4 + 32 + 8 + 4 + 4 + 32,
+    expect(packet.size() == kSnapshotHeaderSize + 52 + 2 * (76 + characterBuildWireSize + 32) + 72 + 12 + 48 + 2 * 56 + 6 * 4 + 2 * 36 + 31 * 29 + 15 * 7 + 6 * 4 + 20 + 14 * 4 + 32 + 8 + 4 + 4 + 32,
         "snapshot packet declares a fixed-width payload");
     expect(packet[0] == 'F' && packet[1] == 'C' && packet[2] == 'M' && packet[3] == 'S', "snapshot magic uses network byte order");
 
@@ -6864,6 +6961,7 @@ int main()
     fallout::multiplayer::testCombatSneakCommands();
     fallout::multiplayer::testAuthoritativeCommandProcessing();
     fallout::multiplayer::testFourPlayerElevatorAuthority();
+    fallout::multiplayer::testSnapshotCharacterIdentity();
     fallout::multiplayer::testSnapshotRoundTripAndRecovery();
     fallout::multiplayer::testNetworkSessionRecoveryPrimitives();
 

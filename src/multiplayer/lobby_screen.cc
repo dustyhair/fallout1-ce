@@ -116,7 +116,7 @@ std::string slotText(PlayerId playerId)
 {
     const CharacterCreationSheet* sheet = sheetForPlayer(playerId);
     if (sheet != nullptr) {
-        return sheet->name;
+        return networkRuntimePlayerName(playerId);
     }
     if (networkRuntimeConnected()) {
         return "< UNASSIGNED >";
@@ -139,7 +139,7 @@ std::string playerChatLabel(PlayerId playerId)
 {
     const CharacterCreationSheet* sheet = sheetForPlayer(playerId);
     if (sheet != nullptr && !sheet->name.empty()) {
-        return sheet->name;
+        return networkRuntimePlayerName(playerId);
     }
     return playerId == kHostPlayerId ? "HOST" : "GUEST";
 }

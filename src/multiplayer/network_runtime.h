@@ -27,6 +27,7 @@ NetworkLaunchMode networkRuntimeMode();
 std::size_t networkRuntimePlayerCount();
 bool networkRuntimeSetPlayerCount(std::size_t playerCount);
 const CharacterCreationSheet* networkRuntimeSheet(PlayerId playerId);
+std::string networkRuntimePlayerName(PlayerId playerId);
 bool networkRuntimeIsGuestReplica();
 PlayerId networkRuntimePresentedPlayerId();
 bool networkRuntimeConnected();

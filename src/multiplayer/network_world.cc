@@ -899,7 +899,8 @@ bool applyActorAndCritterState(const WorldSnapshot& snapshot, bool preserveMovem
 {
     for (const ActorSnapshot& actorState : snapshot.actors) {
         Object* actor = session.entities().findObject(actorState.entityId);
-        if (session.players().setBuild(actorState.ownerId, actorState.build) != PlayerStateError::None) {
+        if (session.players().setName(actorState.ownerId, actorState.name) != PlayerStateError::None
+            || session.players().setBuild(actorState.ownerId, actorState.build) != PlayerStateError::None) {
             std::fprintf(stderr, "Snapshot actor build failed id=%u owner=%u.\n",
                 actorState.entityId.value, actorState.ownerId.value);
             return false;
@@ -11134,6 +11135,11 @@ const std::vector<DialogueBallot>& networkWorldDialogueBallots()
 
 std::string networkWorldDialoguePlayerName(PlayerId playerId)
 {
+    return networkWorldPlayerName(playerId);
+}
+
+std::string networkWorldPlayerName(PlayerId playerId)
+{
     const PlayerCharacterState* player = session.players().find(playerId);
     return player != nullptr ? player->name : std::string();
 }
@@ -11894,6 +11900,7 @@ bool networkWorldCaptureSnapshot(EventSequence lastIncludedEvent, WorldSnapshot&
             player->build,
             std::max(actor->data.critter.poison, 0),
             std::max(actor->data.critter.radiation, 0),
+            player->name,
         });
     }
     for (const auto& entry : worldScenery) {

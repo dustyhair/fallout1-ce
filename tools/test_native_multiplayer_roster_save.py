@@ -79,7 +79,7 @@ def inspect_native_roster_tree(blob, object_ids, script_ids):
                 raise RuntimeError(f'native smoke prototype {pid} is not covered by disk inspection')
             words = item_words[pid]
         data = reader.unpack(f'>{words}i')
-        records.append({'id': object_id, 'pid': pid, 'sid': sid, 'flags': flags,
+        records.append({'id': object_id, 'pid': pid, 'sid': sid, 'flags': flags, 'fid': fid,
                         'depth': depth, 'quantity': quantity, 'data': data,
                         'tile': tile, 'elevation': elevation, 'rotation': rotation})
         for _ in range(entries):
@@ -94,11 +94,12 @@ def inspect_native_roster_tree(blob, object_ids, script_ids):
     return records
 
 
-def inspect_saved_slot(host_profile, players, expected_names=None):
+def inspect_saved_slot(host_profile, players, expected_names=None, slot_number=1):
+    slot_name = f'SLOT{slot_number:02d}'
     candidates = [path for path in host_profile.rglob('*')
-                  if path.name.upper() == 'MULTI.DAT' and path.parent.name.upper() == 'SLOT01']
+                  if path.name.upper() == 'MULTI.DAT' and path.parent.name.upper() == slot_name]
     if len(candidates) != 1:
-        raise RuntimeError(f'expected one native SLOT01/MULTI.DAT, found {candidates}')
+        raise RuntimeError(f'expected one native {slot_name}/MULTI.DAT, found {candidates}')
     path = candidates[0]
     data = path.read_bytes()
     if len(data) < 36 or len(data) > 4 * 1024 * 1024:
@@ -123,6 +124,7 @@ def inspect_saved_slot(host_profile, players, expected_names=None):
     script_ids = set()
     native_records = {}
     builds = []
+    base_stats = {}
     actor_ids = {}
     minimum_inventory_objects = {}
     # Version eight retains 35 base stats, 35 bonuses, 18 skills, 64 perks,
@@ -143,6 +145,7 @@ def inspect_saved_slot(host_profile, players, expected_names=None):
         if name != expected_name:
             raise RuntimeError(f'wrong character assigned to saved slot {expected_id}: {name}')
         builds.append(hashlib.sha256(base_build + build_extension).hexdigest())
+        base_stats[player_id] = struct.unpack_from('>35i', base_build)
         actor_ids[player_id] = actor_id
         if player_id == 1:
             if blob or replacement:
@@ -187,7 +190,7 @@ def inspect_saved_slot(host_profile, players, expected_names=None):
         raise RuntimeError('native sidecar has unexplained trailing data')
     return {'path': path, 'bytes': data, 'generation': generation,
             'blob_digests': remote_blobs, 'build_digests': builds, 'native_records': native_records,
-            'actor_ids': actor_ids,
+            'actor_ids': actor_ids, 'base_stats': base_stats,
             'token_digests': [hashlib.sha256(token).hexdigest() for token in tokens]}
 
 
