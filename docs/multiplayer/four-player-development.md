@@ -575,6 +575,23 @@ afterward. The matching build passes all 20 enabled CTest gates and all 8 disabl
 ones. Named snapshot round trips, malformed names, digest drift and actual TLS
 recovery have separate regression controls.
 
+`tools/test_native_multiplayer_host_reentry.py BINARY CLEAN_DATA_ROOT` covers
+ordinary host input arriving while a native combat walk is still executing.
+That walk pumps input before the command processor records its result. Previously,
+a nested input consumed the next host command number and was rejected as stale;
+every later host command then remained out of sequence, while guests could still
+act. Host submission now rejects nested input before allocating a sequence and
+holds that guard through result publication and checkpoint capture.
+
+The old executable reproduces the failure with `--expect-sequence-gap`: a real
+walk spends AP, the nested facing finishes before the walk returns, and three
+subsequent legal host facing commands fail in the same turn. The fixed executable
+passes the same control with all three later commands accepted and their rotations
+replicated on all four peers. Both controls verify native movement/AP replication,
+unchanged inventories, ordinary Space advancing the host turn and an independent
+guest facing command. No stats, damage, animation state or command history are
+modified by the fixture.
+
 These checks compare ordinary actor positions, local inventory totals and
 combat turns. They do not claim full-state digest convergence, guest rule-probe
 coverage or completed campaign dialogue acceptance. Successful isolated profiles

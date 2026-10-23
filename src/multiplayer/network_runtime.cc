@@ -2102,9 +2102,19 @@ void observeRosterSmokeCommand(const GameCommand& command, const AuthoritativeCo
 
 bool submitHostCommand(GameCommandPayload payload)
 {
-    if (launchOptions.mode != NetworkLaunchMode::Host || !networkWorldActive() || snapshotCapacityFailed()) {
+    // Native movement and interaction animations pump input before the outer
+    // command has been remembered. Reject nested input before consuming a
+    // sequence, or that gap would make all later host commands stale.
+    static bool submissionInFlight = false;
+    if (submissionInFlight || launchOptions.mode != NetworkLaunchMode::Host
+        || !networkWorldActive() || snapshotCapacityFailed()) {
         return false;
     }
+    submissionInFlight = true;
+    struct SubmissionScope {
+        bool& inFlight;
+        ~SubmissionScope() { inFlight = false; }
+    } submissionScope { submissionInFlight };
     GameCommand command;
     command.sequence.value = nextHostCommandSequence++;
     command.playerId = kHostPlayerId;
