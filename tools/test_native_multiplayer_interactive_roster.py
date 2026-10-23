@@ -141,16 +141,48 @@ class NativeSession:
                 raise RuntimeError('ordinary session omitted a canonical player actor')
         print('NATIVE_INTERACTIVE_ENTRY_PASS players=4 menu_input=1 native_character_selection=1 normal_campaign_map=V13ENT.MAP', flush=True)
 
-    def trade(self):
-        first, second = self.process_for_id(3), self.process_for_id(4)
+    def trade(self, first_id=3, second_id=4):
+        if first_id not in range(1, 5) or second_id not in range(1, 5) or first_id == second_id:
+            raise ValueError('trade requires two distinct canonical players')
+        first, second = self.process_for_id(first_id), self.process_for_id(second_id)
+        def actor(player_id):
+            return next(entry for entry in self.state(1)['players'] if entry['player_id'] == player_id)
+        def coordinates(tile):
+            column = tile % 200
+            z = tile // 200 - (column + (column & 1)) // 2
+            return column, -column - z, z
+        def distance(first_tile, second_tile):
+            return max(abs(a - b) for a, b in zip(coordinates(first_tile), coordinates(second_tile)))
+        if distance(actor(first_id)['tile'], actor(second_id)['tile']) > 1:
+            target = actor(second_id)['tile']
+            offsets = [-201, -1, 200, 1, -199, -200] if target % 200 & 1 else [-1, 199, 200, 201, 1, -200]
+            occupied = {entry['tile'] for entry in self.state(1)['players']}
+            goals = sorted((target + offset for offset in offsets if 0 <= target + offset < 40000 and target + offset not in occupied),
+                           key=lambda tile: distance(tile, actor(first_id)['tile']))
+            for goal in goals:
+                self.command(first, f"game_move {goal} {actor(first_id)['elevation']} run")
+                deadline = time.monotonic() + 3
+                while time.monotonic() < deadline and actor(first_id)['tile'] != goal:
+                    time.sleep(0.05)
+                if distance(actor(first_id)['tile'], target) <= 1:
+                    break
+            self.wait(lambda: all(distance(next(entry['tile'] for entry in self.state(peer)['players'] if entry['player_id'] == first_id),
+                                           next(entry['tile'] for entry in self.state(peer)['players'] if entry['player_id'] == second_id)) <= 1
+                                  for peer in self.processes), 'ordinary trade approach on every peer')
+            print(f'NATIVE_INTERACTIVE_TRADE_APPROACH_PASS first={first_id} second={second_id} ordinary_move=1 replicated_adjacency=4', flush=True)
         before = {player: self.inventory_total(player, 40) for player in range(1, 5)}
+        def inventory(player_id):
+            fields = ('entity_id', 'holder_id', 'pid', 'quantity', 'equipped', 'left_hand', 'right_hand', 'armor', 'ammo')
+            return tuple(sorted(tuple(item[field] for field in fields)
+                                for item in self.state(self.process_for_id(player_id))['local_inventory']))
+        observers = {player: inventory(player) for player in range(1, 5) if player not in (first_id, second_id)}
         items = {player: next(item['entity_id'] for item in self.state(self.process_for_id(player))['local_inventory']
-                              if item['pid'] == 40) for player in (3, 4)}
-        self.command(first, 'game_trade_begin 4')
+                              if item['pid'] == 40) for player in (first_id, second_id)}
+        self.command(first, f'game_trade_begin {second_id}')
         self.wait(lambda: all(self.state(player).get('trade') and
-                              {entry['player_id'] for entry in self.state(player)['trade']['participants']} == {3, 4}
-                              for player in self.processes), 'guest-3/4 trade opening')
-        for player_id, process, amount in [(3, first, 1), (4, second, 2)]:
+                              {entry['player_id'] for entry in self.state(player)['trade']['participants']} == {first_id, second_id}
+                              for player in self.processes), f'player-{first_id}/{second_id} trade opening')
+        for player_id, process, amount in [(first_id, first, 1), (second_id, second, 2)]:
             self.input(process, 'key o')
             time.sleep(0.15)
             self.input(process, f'text 0 {items[player_id]} {amount}')
@@ -159,7 +191,7 @@ class NativeSession:
                                   [{'entity_id': items[player_id], 'quantity': amount}]
                                   for entry in self.state(first)['trade']['participants']), f'player {player_id} native offer input')
         self.input(first, 'key c')
-        self.wait(lambda: any(entry['player_id'] == 3 and entry['confirmed']
+        self.wait(lambda: any(entry['player_id'] == first_id and entry['confirmed']
                               for entry in self.state(first)['trade']['participants']), 'first native confirmation')
         if any(self.inventory_total(player, 40) != before[player] for player in before):
             raise RuntimeError('trade transferred inventory before both confirmations')
@@ -167,10 +199,12 @@ class NativeSession:
         self.wait(lambda: all(self.state(player)['phase'] == 'exploration' and not self.state(player)['trade']
                               for player in self.processes), 'second native confirmation and trade completion')
         expected = before.copy()
-        expected[3] += 1
-        expected[4] -= 1
+        expected[first_id] += 1
+        expected[second_id] -= 1
         self.wait(lambda: all(self.inventory_total(player, 40) == expected[player] for player in expected), 'real starting stimpak conservation')
-        print(f'NATIVE_INTERACTIVE_TRADE_PASS first=3 second=4 actual_prompt_input=1 partial_stacks=1 confirmations=2 observers_unchanged=1 participant_stimpaks_conserved={before[3] + before[4]} roster_stimpaks_conserved={sum(before.values())}', flush=True)
+        if any(inventory(player) != original for player, original in observers.items()):
+            raise RuntimeError('trade changed an observer inventory')
+        print(f'NATIVE_INTERACTIVE_TRADE_PASS first={first_id} second={second_id} actual_prompt_input=1 partial_stacks=1 confirmations=2 observers_unchanged=1 observer_inventory_records=2 participant_stimpaks_conserved={before[first_id] + before[second_id]} roster_stimpaks_conserved={sum(before.values())}', flush=True)
 
     def chat(self):
         process = self.process_for_id(4)
@@ -310,6 +344,8 @@ def main():
     parser.add_argument('data_root', type=pathlib.Path)
     parser.add_argument('--port', type=int, default=26560)
     parser.add_argument('--trade', action='store_true')
+    parser.add_argument('--trade-pair', nargs=2, action='append', type=int, choices=(1, 2, 3, 4), metavar=('FIRST', 'SECOND'),
+                        help='Canonical trade participants; repeat for several trades in one session. Requires --trade and defaults to players 3 and 4.')
     parser.add_argument('--chat', action='store_true')
     parser.add_argument('--movement', action='store_true')
     parser.add_argument('--combat', action='store_true', help='Run a bounded ordinary native combat round using starting pistols, public commands and native A/Space input.')
@@ -317,6 +353,8 @@ def main():
     parser.add_argument('--hold', type=int, default=0, help='Leave the isolated ordinary session open for bounded investigation after entry.')
     parser.add_argument('--keep-profiles', action='store_true')
     args = parser.parse_args()
+    if args.trade_pair and (not args.trade or any(first == second for first, second in args.trade_pair)):
+        parser.error('--trade-pair requires --trade and two distinct players')
     if args.combat_start != 'key' and not args.combat:
         parser.error('--combat-start requires --combat')
     root = pathlib.Path(tempfile.mkdtemp(prefix='fallout-interactive-roster-', dir='/var/tmp'))
@@ -328,14 +366,15 @@ def main():
         session.enter_campaign()
         session.verify_entry()
         if args.trade:
-            session.trade()
+            for pair in args.trade_pair or [(3, 4)]:
+                session.trade(*pair)
         if args.chat:
             session.chat()
         if args.movement:
             session.movement()
         if args.combat:
             session.combat(args.combat_start)
-        print('NATIVE_INTERACTIVE_ROSTER_PASS ' + json.dumps({'players': 4, 'trade': args.trade, 'chat': args.chat, 'movement': args.movement, 'combat': args.combat}), flush=True)
+        print('NATIVE_INTERACTIVE_ROSTER_PASS ' + json.dumps({'players': 4, 'trade': args.trade, 'trade_pairs': (args.trade_pair or [(3, 4)]) if args.trade else [], 'chat': args.chat, 'movement': args.movement, 'combat': args.combat}), flush=True)
         if args.hold:
             time.sleep(min(args.hold, 120))
         success = True

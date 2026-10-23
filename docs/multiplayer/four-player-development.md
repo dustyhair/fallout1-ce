@@ -376,6 +376,13 @@ town directions, queued world-map travel, reconnect combat and all rest
 variants passed in 1,074 seconds. The game binary SHA-256 was
 `a3c05e24b0053077d3e5e2516936aadfe3a99f3e5e249670c21bfb0f3980c3eb`.
 
+The initial-readiness candidate also passes all 50 two-player native scenarios
+and the core gate locally, including both town directions, combat reconnect
+and every rest variant. Its SHA-256 is
+`b3f76547a8f7d19ff582690d36af90b96f8cd5f41210ee0c2f74c3aff0c6f815`.
+This candidate precedes the later host-command sequence and early-cancellation
+follow-ups, which receive their own native controls.
+
 The final October 22 build passes all 17 CTest checks and all 23 Python tool
 checks. Targeted host-led town, guest-led town and queued world-map travel
 checks also pass with matching native digests.
@@ -419,6 +426,16 @@ conserve the participants' eight items and the full roster's sixteen, and leave
 players 1 and 2 unchanged. A full 64-character
 message entered through player 4's native chat prompt reaches all four journals.
 Mouse clicks also move each of the four actors, with matching replicated tiles.
+
+Repeat `--trade-pair FIRST SECOND` with `--trade` to exercise several pairs in
+one ordinary session. All six pairs pass in both initiating directions, twelve
+trades without restarting. Each uses the real offer prompts and both native
+confirmations; every trade conserves all sixteen starting stimpaks and leaves
+the two observers' complete inventory records unchanged. The driver walks the
+initiator into native adjacency when needed, then confirms that placement on
+every peer. Native chat and mouse movement still pass after the full sequence.
+For example, `--trade --trade-pair 1 4 --trade-pair 4 1 --chat --movement`
+checks a host/guest pair with each side initiating.
 
 This exposed a production prompt-size defect: the 94-character offer field
 requested a window wider than 640 pixels, so `O` silently failed to open it.
