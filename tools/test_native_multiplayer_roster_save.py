@@ -44,7 +44,9 @@ def inspect_native_roster_tree(blob, object_ids, script_ids):
     prototypes, whose update records contain the listed extra 32-bit words.
     Fail on a new prototype until its native record is explicitly covered.
     """
-    item_words = {4: 3, 8: 3, 21: 3, 29: 2, 40: 1, 41: 2, 79: 3, 211: 1}
+    # PID 30 is the stock 10mm AP ammo prototype. ITEM_TYPE_AMMO writes
+    # updated flags plus ammo quantity, unlike a weapon's three-word record.
+    item_words = {4: 3, 8: 3, 21: 3, 29: 2, 30: 2, 40: 1, 41: 2, 79: 3, 211: 1}
     reader = Reader(blob)
     records = []
 

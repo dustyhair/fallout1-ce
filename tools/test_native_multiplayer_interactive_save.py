@@ -12,6 +12,7 @@ import time
 
 from test_native_multiplayer_interactive_roster import NativeSession
 from test_native_multiplayer_roster_save import inspect_saved_slot
+from test_native_multiplayer_ordinary_loot import verify_empty_bones, verify_loot
 
 
 def snapshot(session):
@@ -123,12 +124,24 @@ def resume(session):
     session.wait_for_world_ready()
 
 
+def verify_stock_disk_inventory(session, saved):
+    records = [record for record in saved['native_records'][4] if record['pid'] in (4, 30)]
+    items = [item for item in session.state(session.process_for_id(4))['local_inventory'] if item['pid'] in (4, 30)]
+    disk = sorted((record['pid'], record['quantity'], record['data'][1]) for record in records)
+    live = sorted((item['pid'], item['quantity'], item['ammo']) for item in items)
+    if {record['pid'] for record in records} != {4, 30} or any(record['depth'] != 1 for record in records) or disk != live:
+        raise RuntimeError('saved player-4 native Knife/ammo records differ from owned journal inventory')
+    print('NATIVE_STOCK_CONTAINER_DISK_PASS owner=4 knife_pid=4 ammo_pid=30 quantities_and_ammo=1 strict_native_tree=1', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('binary', type=pathlib.Path)
     parser.add_argument('data_root', type=pathlib.Path)
     parser.add_argument('--port', type=int, default=28500)
     parser.add_argument('--keep-profiles', action='store_true')
+    parser.add_argument('--stock-container', action='store_true',
+                        help='loot the installed Bones before saving and verify it stays empty after loading')
     args = parser.parse_args()
     if not 1024 <= args.port <= 65534:
         parser.error('port must leave room for two session ports between 1024 and 65535')
@@ -142,7 +155,11 @@ def main():
         session.verify_entry()
         session.trade()
         session.movement()
+        if args.stock_container:
+            verify_loot(session)
         saved, baseline = native_save(session)
+        if args.stock_container:
+            verify_stock_disk_inventory(session, saved)
         restart(session, args.port + 1)
         resume(session)
         restored = snapshot(session)
@@ -152,6 +169,13 @@ def main():
         names = {actor['player_id']: actor['name'] for actor in session.state(1)['players']}
         if inspect_saved_slot(session.directory(1), 4, names) != saved:
             raise RuntimeError('ordinary resume modified native saved actor/build/token identities or published sidecar')
+        if args.stock_container:
+            verify_stock_disk_inventory(session, saved)
+            verify_empty_bones(session)
+            if snapshot(session) != restored:
+                raise RuntimeError('post-load empty Bones Take All changed restored actor or inventory state')
+            print('NATIVE_STOCK_CONTAINER_SAVE_RESUME_PASS looter=4 stock_knife_and_ammo_preserved=1 '
+                  'installed_bones_tile=17488 empty_after_fresh_load=1 take_all_no_duplicate=1', flush=True)
         print('NATIVE_INTERACTIVE_SAVE_RESUME_PASS players=4 actual_new_game=1 native_save_ui=1 host_load_menu=1 '
               'guest_character_lobby=1 canonical_actor_ids=1 local_inventories=4 hp_ap_placements=1 '
               'published_sidecar_unchanged=1 full_world_digest=0', flush=True)

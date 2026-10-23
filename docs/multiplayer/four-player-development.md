@@ -427,7 +427,20 @@ fragments writes to at most 4096 bytes and spaces them by at least 1 ms.
 The basic and combined cross-host waves pass under those conditions, including
 authenticated reconnect and remote-player dialogue. Byte accounting identifies
 queued encrypted bytes discarded on the deliberately abandoned first stream;
-the replacement stream completes the fixture. Three real socket controls cover
+the replacement stream completes the fixture.
+
+The final startup follow-up `6e42b717` also passes both real cross-host waves
+through that relay: travel/reconnect and the combined non-story wave. The latter
+includes rest, trade, rewards, a real encounter, companions, guest-4 dialogue,
+combat and loot. Both explicitly release the initial readiness gate, reach one
+four-peer digest and keep guest rule counters at zero. Local SHA-256 is
+`384364d148fba30489227c1223c50cf57075f003db16b6d4411c5f3c48ef0328`;
+the exact source built with remote GCC 13 produces
+`c9b39558462468c855479c309ebd4fd3ad7c850e48968b5b27b0d73a4070921a`.
+Successful and classified failed profiles, tunnels and today's isolated remote
+build setup were removed after the waves completed.
+
+Three real socket controls cover
 byte conservation, bounded queues/backpressure, half-close, forced reset,
 subsequent reconnect and complete worker/socket cleanup.
 
@@ -532,6 +545,14 @@ have empty inventories, so it is not a claim about populated creature drops.
 Both ordinary encounter controls and this container check pass with the initial
 readiness barrier enabled. The shared ordinary driver waits for the public
 ALL PLAYERS READY status before submitting gameplay actions.
+
+The ordinary save driver also accepts `--stock-container`. Player 4 takes the
+installed Bones knife and ammo through the native UI before saving. Both items
+survive a fresh four-process Load Game and lobby resume with matching quantities,
+canonical ownership and native ammo data. Independent inspection decodes the
+known stock ammo prototype explicitly; unknown prototypes still fail closed.
+Reopening Bones after loading and taking again changes no inventory or actor
+state, so the emptied container persists without duplicating its contents.
 
 These checks compare ordinary actor positions, local inventory totals and
 combat turns. They do not claim full-state digest convergence, guest rule-probe

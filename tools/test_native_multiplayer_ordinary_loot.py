@@ -33,6 +33,26 @@ def human_state(session, process):
     return state['phase'], tuple((actor['player_id'], actor['tile'], actor['hp'], actor['ap']) for actor in state['players'])
 
 
+def verify_empty_bones(session):
+    """Reopen the installed Bones by native identity, including after load."""
+    process = session.process_for_id(4)
+    target = next((item for item in session.state(process)['visible_interactables']
+                   if item['pid'] == 211 and item['tile'] == 17488 and item['kind'] == 'container'), None)
+    if target is None:
+        raise RuntimeError('installed entrance Bones container is not visible for empty reopen')
+    before = {player_id: inventory(session, player_id) for player_id in range(1, 5)}
+    session.command(process, f"game_loot {target['entity_id']}")
+    session.wait(lambda: session.state(process)['loot_window_open'], 'ordinary empty Bones reopen')
+    session.input(process, 'key A')
+    time.sleep(0.5)
+    session.input(process, 'key escape')
+    session.wait(lambda: not session.state(process)['loot_window_open'] and
+                 len({human_state(session, peer) for peer in session.processes}) == 1,
+                 'empty Bones native UI close and replicated human state')
+    if {player_id: inventory(session, player_id) for player_id in range(1, 5)} != before:
+        raise RuntimeError('reopening the emptied stock container duplicated or moved inventory')
+
+
 def verify_loot(session):
     process = session.process_for_id(4)
     state = session.state(process)
@@ -66,17 +86,9 @@ def verify_loot(session):
                  all(session.state(peer)['phase'] == 'exploration' for peer in session.processes)
                  and len({human_state(session, peer) for peer in session.processes}) == 1,
                  'native Bones UI close and replicated ordinary approach')
-    after = {player_id: inventory(session, player_id) for player_id in range(1, 5)}
     # Reopening and taking again must not duplicate the native contents.
     time.sleep(0.3)
-    session.command(process, f"game_loot {target['entity_id']}")
-    session.wait(lambda: session.state(process)['loot_window_open'], 'ordinary empty Bones reopen')
-    session.input(process, 'key A')
-    time.sleep(0.5)
-    session.input(process, 'key escape')
-    session.wait(lambda: not session.state(process)['loot_window_open'], 'empty Bones native UI close')
-    if {player_id: inventory(session, player_id) for player_id in range(1, 5)} != after:
-        raise RuntimeError('reopening the emptied stock container duplicated or moved inventory')
+    verify_empty_bones(session)
     print('NATIVE_ORDINARY_POPULATED_CONTAINER_PASS players=4 looter=4 installed_bones_tile=17488 stock_knife_added=1 stock_ammo_clip_added=1 canonical_holder=4 observers_unchanged=3 native_take_all=1 native_window_open_close=1 replicated_human_state=4 empty_reopen_no_duplicate=1 helper_setup=0', flush=True)
 
 
