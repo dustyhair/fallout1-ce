@@ -535,6 +535,17 @@ records, and matching human HP/AP/tiles on all four peers. The runner rejects
 healing above the full-HP starting baseline. Damage, items and healing use the
 ordinary native game rules.
 
+The encounter runner's `--require-reload` option first unloads player 4's real
+starting pistol through the native Inventory context menu. It requires
+`xdotool` for a held mouse button inside the isolated Xvfb display. The unload
+conserves all 84 starting rounds. During combat, player 4's authenticated reload
+restores the pistol from 0 to 12 rounds, spends exactly 2 AP, preserves total
+ammunition, and leaves the other three players' HP, AP, positions and inventory
+unchanged. All four peers report the resulting AP. The option requires that
+reload to occur before natural victory and corpse UI checks, and checks native
+XP against the number of newly witnessed dead rats. The default control still
+requires its original 25 XP encounter.
+
 `tools/test_native_multiplayer_ordinary_loot.py BINARY CLEAN_DATA_ROOT` starts
 another ordinary session and has player 4 approach the installed Bones item
 container at tile 17488. The real loot window and native Take All transfer its
