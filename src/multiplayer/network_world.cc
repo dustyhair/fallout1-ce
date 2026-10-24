@@ -211,6 +211,100 @@ struct PendingDialogueMapTransition {
 std::optional<PendingDialogueMapTransition> pendingDialogueMapTransition;
 bool scriptedSceneryTransitionInProgress = false;
 std::optional<MapTransition> capturedSceneryMapTransition;
+struct ShortSceneryTimerContext {
+    Object* target;
+    Object* actor;
+    int time;
+    int fixedParam;
+};
+std::optional<ShortSceneryTimerContext> shortSceneryTimerContext;
+
+bool sameQueueEvent(const QueueEventState& first, const QueueEventState& second)
+{
+    return first.time == second.time && first.eventType == second.eventType
+        && first.owner == second.owner && first.payloadCount == second.payloadCount
+        && first.payload == second.payload;
+}
+
+bool newSceneryTimer(const QueueEventState& event, Object* target,
+    const std::vector<QueueEventState>& before, const std::vector<QueueEventState>& after)
+{
+    if (event.owner != target || event.eventType != EVENT_TYPE_SCRIPT) return false;
+    auto matches = [&](const QueueEventState& candidate) { return sameQueueEvent(event, candidate); };
+    return std::count_if(after.begin(), after.end(), matches)
+        > std::count_if(before.begin(), before.end(), matches);
+}
+
+// Stock manholes defer move_to(dude_obj) by two ticks. Resolve that short native
+// action before its command's acting-player scope and placement transaction end.
+bool resolveShortSceneryTimer(Object* actor, Object* target,
+    const std::vector<QueueEventState>& before)
+{
+    std::vector<QueueEventState> after;
+    if (!queue_capture_state(after)) return false;
+    const QueueEventState* selected = nullptr;
+    for (const auto& event : after) {
+        if (newSceneryTimer(event, target, before, after)
+            && event.payloadCount == 2 && event.payload[0] == target->sid
+            && event.time >= game_time()
+            && static_cast<long long>(event.time) - game_time() <= 10
+            && (selected == nullptr || event.time < selected->time)) selected = &event;
+    }
+    if (selected == nullptr) return true;
+    int deadline = selected->time;
+    shortSceneryTimerContext = ShortSceneryTimerContext { target, actor, deadline, selected->payload[1] };
+    bool previousSceneryScope = scriptedSceneryTransitionInProgress;
+    scriptedSceneryTransitionInProgress = false;
+    bool completed = true;
+    Object* host = session.entities().findObject(session.playerActorId(kHostPlayerId));
+    {
+        // Other due events retain the ordinary world/host context. Only the
+        // selected scenery's callback temporarily restores the command actor.
+        ScopedActorPlayerContext worldContext(host);
+        for (int boundary = 0; boundary < 32; ++boundary) {
+            int next = queue_next_time();
+            if (next <= 0 || next > deadline) break;
+            set_game_time(std::max(game_time(), next));
+            if (queue_process() != 0 || game_user_wants_to_quit != 0) {
+                completed = false;
+                break;
+            }
+            if (game_time() >= deadline) break;
+        }
+    }
+    scriptedSceneryTransitionInProgress = previousSceneryScope;
+    shortSceneryTimerContext.reset();
+    return completed && game_time() >= deadline;
+}
+
+class SceneryTimerRollback {
+public:
+    SceneryTimerRollback(Object* target, const std::vector<QueueEventState>& before)
+        : target_(target), before_(before) {}
+    ~SceneryTimerRollback()
+    {
+        if (committed) return;
+        std::vector<QueueEventState> current;
+        if (!queue_capture_state(current)) return;
+        auto remaining = before_;
+        std::vector<QueueEventState> retained;
+        for (const auto& event : current) {
+            if (event.owner == target_ && event.eventType == EVENT_TYPE_SCRIPT) {
+                auto old = std::find_if(remaining.begin(), remaining.end(), [&](const auto& candidate) {
+                    return sameQueueEvent(event, candidate);
+                });
+                if (old == remaining.end()) continue;
+                remaining.erase(old);
+            }
+            retained.push_back(event);
+        }
+        if (retained.size() != current.size()) queue_replace_state(retained);
+    }
+    bool committed = false;
+private:
+    Object* target_;
+    const std::vector<QueueEventState>& before_;
+};
 struct PendingRestProposal {
     std::int32_t minutes = 0;
     PlayerId proposer;
@@ -2981,9 +3075,14 @@ public:
         }
 
         int oldMapElevation = map_elevation;
+        std::vector<QueueEventState> previousQueue;
+        if (!queue_capture_state(previousQueue)) return execution;
+        SceneryTimerRollback timerRollback(target, previousQueue);
         capturedSceneryMapTransition.reset();
         scriptedSceneryTransitionInProgress = true;
         int useResult = obj_use(actor, target);
+        if (useResult != -1 && !capturedSceneryMapTransition.has_value()
+            && !resolveShortSceneryTimer(actor, target, previousQueue)) useResult = -1;
         scriptedSceneryTransitionInProgress = false;
         std::optional<MapTransition> requestedTransition = capturedSceneryMapTransition;
         capturedSceneryMapTransition.reset();
@@ -3006,6 +3105,7 @@ public:
             execution.status = proposal.status;
             execution.phaseRevision = proposal.phaseRevision;
             execution.proposedWorldMap = proposal.status == CommandExecutionStatus::Applied;
+            timerRollback.committed = execution.proposedWorldMap;
             return execution;
         }
 
@@ -3081,6 +3181,7 @@ public:
         execution.status = CommandExecutionStatus::Applied;
         if (!capturePlayerPlacementRoster(execution.placements)) return SceneryTransitionExecution {};
         execution.phaseRevision = session.phaseRevision();
+        timerRollback.committed = true;
         return execution;
     }
 
@@ -5475,6 +5576,22 @@ Object* networkWorldScriptedSceneryTransitionActor(Object* requestedActor)
     return scriptedSceneryTransitionInProgress && requestedActor == obj_dude
         ? actingPlayerActorOr(requestedActor)
         : requestedActor;
+}
+
+bool networkWorldRunSceneryTransitionTimer(Object* owner, int scriptId, int fixedParam)
+{
+    if (!shortSceneryTimerContext.has_value()
+        || shortSceneryTimerContext->target != owner
+        || owner == nullptr || owner->sid != scriptId
+        || shortSceneryTimerContext->time != game_time()
+        || shortSceneryTimerContext->fixedParam != fixedParam) return false;
+    Object* actor = shortSceneryTimerContext->actor;
+    ScopedActorPlayerContext acting(actor);
+    bool previous = scriptedSceneryTransitionInProgress;
+    scriptedSceneryTransitionInProgress = true;
+    exec_script_proc(scriptId, SCRIPT_PROC_TIMED);
+    scriptedSceneryTransitionInProgress = previous;
+    return true;
 }
 
 static bool runNpcBarterSmokeTest()

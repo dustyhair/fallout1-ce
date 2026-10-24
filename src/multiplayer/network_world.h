@@ -98,6 +98,7 @@ bool networkWorldIsLocalItemDrop(Object* source, Object* item);
 bool networkWorldItemUseInProgress();
 bool networkWorldCaptureScriptedMapTransition(const MapTransition& transition);
 Object* networkWorldScriptedSceneryTransitionActor(Object* requestedActor);
+bool networkWorldRunSceneryTransitionTimer(Object* owner, int scriptId, int fixedParam);
 void networkWorldHandleObjectDestroyed(Object* object);
 void networkWorldHandleItemReplacement(Object* removed, Object* replacement);
 void networkWorldHandleItemSplit(Object* original, Object* remainder);

@@ -265,6 +265,12 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                     "${CMAKE_CURRENT_BINARY_DIR}")
             set_tests_properties(native-map-exit-preflight PROPERTIES TIMEOUT 360)
 
+            add_test(NAME native-scenery-timer
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_scenery_timer.py"
+                    "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(native-scenery-timer PROPERTIES TIMEOUT 360)
+
             add_test(NAME native-worldmap-disconnect
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_worldmap_disconnect.py"

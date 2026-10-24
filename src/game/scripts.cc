@@ -778,6 +778,9 @@ int script_q_process(Object* obj, void* data)
 
     script->fixedParam = scriptEvent->fixedParam;
 
+    if (multiplayer::networkWorldRunSceneryTransitionTimer(obj,
+            scriptEvent->sid, scriptEvent->fixedParam)) return 0;
+
     if (multiplayer::networkWorldActive() && script->owner != nullptr
         && isPartyMember(script->owner)
         && !multiplayer::networkWorldCombatOwner(script->owner).has_value()) {

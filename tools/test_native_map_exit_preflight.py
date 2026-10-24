@@ -107,7 +107,7 @@ def without_dependency_outputs(arguments):
     return result
 
 
-def main():
+def main(probe_filename='native_map_exit_preflight_test.cc', label='NATIVE_MAP_EXIT_PREFLIGHT'):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('build_directory', type=pathlib.Path)
     args = parser.parse_args()
@@ -130,14 +130,14 @@ def main():
         root = pathlib.Path(directory)
         obj = root / 'probe.o'
         binary = root / 'probe'
-        compile_arguments[compile_arguments.index('-c') + 1] = str(source / 'tests/native_map_exit_preflight_test.cc')
+        compile_arguments[compile_arguments.index('-c') + 1] = str(source / 'tests' / probe_filename)
         compile_arguments[compile_arguments.index('-o') + 1] = str(obj)
         run_bounded(compile_arguments, cwd=compile_directory, timeout=240)
         link_arguments[link_arguments.index('-o') + 1] = str(binary)
         link_arguments.insert(link_arguments.index('-o'), str(obj))
         run_bounded(link_arguments, cwd=build, timeout=60)
         run_bounded([str(binary)], timeout=15)
-    print('NATIVE_MAP_EXIT_PREFLIGHT_PASS controls=3 native_callbacks=1 temporary_build_removed=1', flush=True)
+    print(f'{label}_PASS native_callbacks=1 temporary_build_removed=1', flush=True)
 
 
 if __name__ == '__main__':
