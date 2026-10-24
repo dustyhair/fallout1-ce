@@ -35,6 +35,23 @@ class NativeRosterDiskInspectionTest(unittest.TestCase):
         self.assertEqual(records[1]['sid'], 0x02000001)
         self.assertEqual(records[2]['quantity'], 4)
 
+    def test_quest_misc_charges_preserve_following_item_alignment(self):
+        # Stock chip, repair book, scorpion tail and pump parts are MISC.
+        # proto_write_protoUpdateData writes flags AND charges for this type.
+        for pid in (55, 76, 92, 98):
+            with self.subTest(pid=pid):
+                quest = object_record(101, pid, data=[0, -1])
+                medicine = object_record(102, 40)
+                tree = object_record(100, 0x01000000,
+                                     children=[(1, quest), (4, medicine)])
+                records = DRIVER.inspect_native_roster_tree(tree, set(), set())
+                self.assertEqual(records[1]['data'], (0, -1))
+                self.assertEqual((records[2]['pid'], records[2]['quantity']), (40, 4))
+                truncated = object_record(100, 0x01000000,
+                                          children=[(1, object_record(101, pid))])
+                with self.assertRaises(RuntimeError):
+                    DRIVER.inspect_native_roster_tree(truncated, set(), set())
+
     def test_every_truncated_record_and_trailing_byte_rejects(self):
         for length in range(len(self.tree)):
             with self.subTest(length=length), self.assertRaises(RuntimeError):

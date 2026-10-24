@@ -48,7 +48,12 @@ def inspect_native_roster_tree(blob, object_ids, script_ids):
     # updated flags plus ammo quantity, unlike a weapon's three-word record.
     # The ordinary dead-traveler encounter also carries a Spear (7) and
     # Iguana-on-a-stick (81), using native weapon and ordinary item records.
-    item_words = {4: 3, 7: 3, 8: 3, 21: 3, 29: 2, 30: 2, 40: 1, 41: 2, 79: 3, 81: 1, 211: 1}
+    # Stock quest items 55 (chip), 76 (repair book), 92 (tail), and 98
+    # (pump parts) are native misc prototypes with updated flags and a charges word.
+    item_words = {
+        4: 3, 7: 3, 8: 3, 21: 3, 29: 2, 30: 2, 40: 1, 41: 2,
+        55: 2, 76: 2, 79: 3, 81: 1, 92: 2, 98: 2, 211: 1,
+    }
     reader = Reader(blob)
     records = []
 
