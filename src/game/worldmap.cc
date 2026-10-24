@@ -1148,6 +1148,13 @@ WorldMapTravelStepResult worldmap_authoritative_travel_step()
         break;
     }
 
+    // Native Bresenham walking can exhaust the line one pixel short of the
+    // clicked point. Honor its completion before advancing time or dispatching
+    // queues; another step would publish a line index beyond the route length.
+    if (movement == WorldMapTravelStepStatus::Arrived) {
+        return finish(WorldMapTravelStepStatus::Arrived);
+    }
+
     if (advanceTime) {
         if (time_adder < 0 || game_time() > std::numeric_limits<int>::max() - time_adder) {
             return finish(WorldMapTravelStepStatus::QueueInterrupted);

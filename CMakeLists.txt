@@ -205,6 +205,13 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
             target_compile_options(fallout-native-targeted-combat-entry-test PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
             target_link_options(fallout-native-targeted-combat-entry-test PRIVATE -Wl,--gc-sections)
             add_test(NAME native-targeted-combat-entry COMMAND fallout-native-targeted-combat-entry-test)
+
+            add_executable(fallout-native-worldmap-arrival-test tests/native_worldmap_arrival_test.cc src/multiplayer/acting_player_context.cc)
+            target_include_directories(fallout-native-worldmap-arrival-test PRIVATE src)
+            target_link_libraries(fallout-native-worldmap-arrival-test PRIVATE SDL2::SDL2)
+            target_compile_options(fallout-native-worldmap-arrival-test PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+            target_link_options(fallout-native-worldmap-arrival-test PRIVATE -Wl,--gc-sections)
+            add_test(NAME native-worldmap-arrival COMMAND fallout-native-worldmap-arrival-test)
         endif()
     endif()
 
