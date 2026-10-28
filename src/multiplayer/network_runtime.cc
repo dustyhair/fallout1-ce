@@ -10319,10 +10319,21 @@ bool networkRuntimeHandleLocalSceneryTransition(Object* target)
         return false;
     }
     Proto* proto = nullptr;
-    if (proto_ptr(target->pid, &proto) == -1
-        || (proto->scenery.type != SCENERY_TYPE_STAIRS
-            && proto->scenery.type != SCENERY_TYPE_LADDER_UP
-            && proto->scenery.type != SCENERY_TYPE_LADDER_DOWN)) {
+    if (proto_ptr(target->pid, &proto) == -1 || proto == nullptr) {
+        return false;
+    }
+    // Generic use has no authenticated guest command. Keep replicas from
+    // entering the local native-use fallback.
+    if (launchOptions.mode == NetworkLaunchMode::Join
+        && proto->scenery.type == SCENERY_TYPE_GENERIC
+        && proto_action_can_use(target->pid)) {
+        char message[] = "Ask P1 to use this object.";
+        display_print(message);
+        return true;
+    }
+    if (proto->scenery.type != SCENERY_TYPE_STAIRS
+        && proto->scenery.type != SCENERY_TYPE_LADDER_UP
+        && proto->scenery.type != SCENERY_TYPE_LADDER_DOWN) {
         return false;
     }
     std::optional<EntityId> transitionId = networkWorldFindEntity(target);

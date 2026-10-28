@@ -755,7 +755,9 @@ integrated build. Native four-client UI checks covered the feedback, including
 35 seconds of stationary fidgets and automatic exit deferral. The ordinary
 campaign also completed the previously blocked visited-map return to Vault 13.
 Generic scenery use still requires the working host path; it has no
-authenticated guest command.
+authenticated guest command. Explicit guest Use displays "Ask P1 to use this
+object." Native four-client checks confirmed that Look remains distinct and
+host Use still opens the entry portal on every peer.
 
 ## Remaining acceptance
 
