@@ -3,6 +3,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <vector>
 
 #include "game/object_types.h"
@@ -83,6 +84,17 @@ struct QueueEventState {
     std::array<int, kQueueEventStatePayloadValues> payload {};
 };
 
+// Transient identity for a native queue node. Zero is invalid. Handles never
+// enter saves or network payloads and are replaced on queue load/replacement.
+using QueueEventHandle = std::uint64_t;
+struct QueueEventEntry {
+    QueueEventHandle handle = 0;
+    // Dispatch that enqueued this node, or zero outside queue processing.
+    // Loaded/replaced events have no process-local enqueue provenance.
+    QueueEventHandle enqueueDispatch = 0;
+    QueueEventState state;
+};
+
 extern EventTypeDescription q_func[EVENT_TYPE_COUNT];
 
 // Allocate and validate a complete event list before changing native state.
@@ -128,14 +140,18 @@ int queue_add(int delay, Object* owner, void* data, int eventType);
 int queue_add_player_explosion(int delay, Object* owner, int playerId, bool premature);
 int queue_remove(Object* owner);
 int queue_remove_this(Object* owner, int eventType);
+bool queue_remove_event(QueueEventHandle handle);
 bool queue_find(Object* owner, int eventType);
 bool queue_owner_id_is_resolved(int objectId);
 int queue_process();
+// The currently executing handler's node, or zero outside native dispatch.
+QueueEventHandle queue_current_event_handle();
 void queue_clear();
 void queue_clear_type(int eventType, QueueEventHandler* fn);
 int queue_next_time();
 void queue_leaving_map();
 bool queue_capture_state(std::vector<QueueEventState>& state);
+bool queue_capture_entries(std::vector<QueueEventEntry>& entries);
 bool queue_replace_state(const std::vector<QueueEventState>& state);
 
 } // namespace fallout

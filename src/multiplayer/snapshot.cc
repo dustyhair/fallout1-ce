@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <limits>
+#include <set>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -25,7 +27,7 @@ constexpr std::size_t kCharacterBuildSnapshotSize = kCharacterBuildValueCount * 
 constexpr std::size_t kActorNameSnapshotSize = 1 + kCharacterNameMaxLength;
 constexpr std::size_t kActorSnapshotSize = 76 + kCharacterBuildSnapshotSize + kActorNameSnapshotSize;
 constexpr std::size_t kCritterSnapshotSize = 72;
-constexpr std::size_t kDoorSnapshotSize = 12;
+constexpr std::size_t kDoorSnapshotSize = 32;
 constexpr std::size_t kScenerySnapshotSize = 48;
 constexpr std::size_t kItemSnapshotSize = 56;
 constexpr std::size_t kTimedEventSnapshotSize = 36;
@@ -490,6 +492,11 @@ void appendDoor(std::vector<std::uint8_t>& bytes, const DoorSnapshot& door)
     appendUint8(bytes, door.locked ? 1 : 0);
     appendUint16(bytes, 0);
     appendUint32(bytes, static_cast<std::uint32_t>(door.frame));
+    appendUint32(bytes, static_cast<std::uint32_t>(door.pid));
+    appendUint32(bytes, static_cast<std::uint32_t>(door.fid));
+    appendUint32(bytes, static_cast<std::uint32_t>(door.tile));
+    appendUint32(bytes, static_cast<std::uint32_t>(door.elevation));
+    appendUint32(bytes, static_cast<std::uint32_t>(door.rotation));
 }
 
 void appendScenery(std::vector<std::uint8_t>& bytes, const ScenerySnapshot& scenery)
@@ -836,6 +843,7 @@ SnapshotError validateSnapshot(const WorldSnapshot& snapshot)
         }
     }
 
+    std::set<std::tuple<int, int, int>> doorIdentities;
     for (const DoorSnapshot& door : snapshot.doors) {
         if (!isValid(door.entityId)) {
             return SnapshotError::InvalidEntityId;
@@ -843,7 +851,13 @@ SnapshotError validateSnapshot(const WorldSnapshot& snapshot)
         if (!entityIds.insert(door.entityId.value).second) {
             return SnapshotError::DuplicateEntityId;
         }
-        if (door.frame < 0) {
+        if (door.frame < 0 || door.open != (door.frame != 0)
+            || door.pid < 0 || FID_TYPE(door.pid) != OBJ_TYPE_SCENERY
+            || door.fid < 0 || FID_TYPE(door.fid) != OBJ_TYPE_SCENERY
+            || !hexGridTileIsValid(door.tile)
+            || door.elevation < 0 || door.elevation > 2
+            || door.rotation < 0 || door.rotation > 5
+            || !doorIdentities.emplace(door.pid, door.tile, door.elevation).second) {
             return SnapshotError::InvalidDoorState;
         }
     }
@@ -1292,6 +1306,11 @@ SnapshotDecodeResult decodeSnapshot(const std::vector<std::uint8_t>& packet)
         door.open = open != 0;
         door.locked = locked != 0;
         door.frame = static_cast<std::int32_t>(readUint32(packet, offset));
+        door.pid = static_cast<std::int32_t>(readUint32(packet, offset));
+        door.fid = static_cast<std::int32_t>(readUint32(packet, offset));
+        door.tile = static_cast<std::int32_t>(readUint32(packet, offset));
+        door.elevation = static_cast<std::int32_t>(readUint32(packet, offset));
+        door.rotation = static_cast<std::int32_t>(readUint32(packet, offset));
         result.snapshot.doors.push_back(door);
     }
 

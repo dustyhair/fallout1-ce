@@ -50,6 +50,7 @@ static int gmouse_3d_set_flat_fid(int fid, Rect* rect);
 static int gmouse_3d_reset_flat_fid(Rect* rect);
 static int gmouse_3d_move_to(int x, int y, int elevation, Rect* a4);
 static int gmouse_check_scrolling(int x, int y, int cursor);
+static void gmouse_shot_warning(unsigned int playerNumber, int mouseX = 0, int mouseY = 0);
 
 // 0x505258
 static bool gmouse_initialized = false;
@@ -300,6 +301,57 @@ static int gmouse_3d_last_mouse_x;
 // 0x595208
 static int gmouse_3d_last_mouse_y;
 
+static int gmouse_shot_warning_win = -1;
+static unsigned int gmouse_shot_warning_player = 0;
+
+// The native to-hit canvas is only 50x21. Keep its percentage intact and put
+// the co-op warning beside it, outside the pointer's click position.
+static void gmouse_shot_warning(unsigned int playerNumber, int mouseX, int mouseY)
+{
+    if (gmouse_shot_warning_win != -1 && playerNumber == gmouse_shot_warning_player) {
+        return;
+    }
+
+    if (gmouse_shot_warning_win != -1) {
+        win_delete(gmouse_shot_warning_win);
+        gmouse_shot_warning_win = -1;
+    }
+    gmouse_shot_warning_player = 0;
+    if (playerNumber == 0) {
+        return;
+    }
+
+    char warning[64];
+    snprintf(warning, sizeof(warning), "P%u in line of fire", playerNumber);
+    int oldFont = text_curr();
+    text_font(101);
+    int width = text_width(warning) + 8;
+    int height = text_height() + 8;
+    int x = mouseX + 24;
+    if (x + width > scr_size.lrx + 1) {
+        x = scr_size.lrx + 1 - width;
+    }
+    if (x < scr_size.ulx) {
+        x = scr_size.ulx;
+    }
+    int y = mouseY + 24;
+    if (y + height > scr_size.lry - 99) {
+        y = mouseY - height - 24;
+    }
+    if (y < scr_size.uly) {
+        y = scr_size.uly;
+    }
+
+    gmouse_shot_warning_win = win_add(x, y, width, height, colorTable[0],
+        WINDOW_DONT_MOVE_TOP | WINDOW_FIXED_TEXTURE_OFFSETS);
+    if (gmouse_shot_warning_win != -1) {
+        win_print(gmouse_shot_warning_win, warning, width - 8, 4, 4, colorTable[32747]);
+        win_draw(gmouse_shot_warning_win);
+        gmouse_shot_warning_player = playerNumber;
+    }
+    text_font(oldFont);
+}
+
 // 0x59520C
 Object* obj_mouse;
 
@@ -357,6 +409,7 @@ void gmouse_exit()
     }
 
     mouse_hide();
+    gmouse_shot_warning(0);
 
     mouse_set_shape(NULL, 0, 0, 0, 0, 0, 0);
 
@@ -388,6 +441,7 @@ void gmouse_enable()
 // 0x44307C
 void gmouse_disable(int a1)
 {
+    gmouse_shot_warning(0);
     if (gmouse_enabled) {
         gmouse_set_cursor(MOUSE_CURSOR_NONE);
         gmouse_enabled = 0;
@@ -583,6 +637,9 @@ void gmouse_bk_process()
     mouse_get_position(&mouseX, &mouseY);
 
     int oldMouseCursor = gmouse_current_cursor;
+    if (mouseX != gmouse_3d_last_mouse_x || mouseY != gmouse_3d_last_mouse_y) {
+        gmouse_shot_warning(0);
+    }
     if (gmouse_check_scrolling(mouseX, mouseY, MOUSE_CURSOR_NONE) == 0) {
         switch (oldMouseCursor) {
         case MOUSE_CURSOR_SCROLL_NW:
@@ -653,8 +710,13 @@ void gmouse_bk_process()
     }
 
     unsigned int v3 = get_bk_time();
+    bool coopTargeting = gmouse_3d_current_mode == GAME_MOUSE_MODE_CROSSHAIR
+        && multiplayer::networkWorldActive();
+    if (!coopTargeting) {
+        gmouse_shot_warning(0);
+    }
     if (mouseX == gmouse_3d_last_mouse_x && mouseY == gmouse_3d_last_mouse_y) {
-        if (gmouse_3d_hover_test || elapsed_tocks(v3, gmouse_3d_last_move_time) < 250) {
+        if ((gmouse_3d_hover_test && !coopTargeting) || elapsed_tocks(v3, gmouse_3d_last_move_time) < 250) {
             return;
         }
 
@@ -723,11 +785,12 @@ void gmouse_bk_process()
                 }
             } else if (gmouse_3d_current_mode == GAME_MOUSE_MODE_CROSSHAIR) {
                 Object* pointedObject = object_under_mouse(OBJ_TYPE_CRITTER, false, map_elevation);
+                Object* playerObstruction = nullptr;
                 if (pointedObject != NULL) {
                     int color;
                     int accuracy;
                     char formattedAccuracy[8];
-                    if (combat_to_hit(pointedObject, &accuracy)) {
+                    if (combat_to_hit(pointedObject, &accuracy, coopTargeting ? &playerObstruction : nullptr)) {
                         snprintf(formattedAccuracy, sizeof(formattedAccuracy), "%d%%", accuracy);
                         color = colorTable[32767];
                     } else {
@@ -753,6 +816,9 @@ void gmouse_bk_process()
                         tile_refresh_rect(&tmp, map_elevation);
                     }
                 }
+
+                auto* player = multiplayer::playerStateForActor(playerObstruction);
+                gmouse_shot_warning(player != nullptr ? player->id.value : 0, mouseX, mouseY);
 
                 gmouse_3d_last_move_time = v3;
                 gmouse_3d_hover_test = true;
@@ -1273,6 +1339,10 @@ int gmouse_set_cursor(int cursor)
         return -1;
     }
 
+    if (cursor != MOUSE_CURSOR_NONE) {
+        gmouse_shot_warning(0);
+    }
+
     if (cursor != MOUSE_CURSOR_ARROW && cursor == gmouse_current_cursor && (gmouse_current_cursor < 25 || gmouse_current_cursor >= 27)) {
         return -1;
     }
@@ -1380,6 +1450,8 @@ void gmouse_3d_set_mode(int mode)
     if (mode == gmouse_3d_current_mode) {
         return;
     }
+
+    gmouse_shot_warning(0);
 
     int fid = art_id(OBJ_TYPE_INTERFACE, 0, 0, 0, 0);
     gmouse_3d_set_fid(fid);
@@ -1612,6 +1684,7 @@ void gmouse_3d_on()
 // 0x4448C8
 void gmouse_3d_off()
 {
+    gmouse_shot_warning(0);
     if (!gmouse_initialized) {
         return;
     }

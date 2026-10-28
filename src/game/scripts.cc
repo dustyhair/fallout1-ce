@@ -1087,6 +1087,7 @@ void scripts_request_townmap()
         game_user_wants_to_quit = 1;
     }
 
+    if (multiplayer::networkWorldCaptureSceneryWorldMapRequest()) return;
     scriptState.requests |= SCRIPT_REQUEST_TOWN_MAP;
 }
 
@@ -1097,6 +1098,7 @@ void scripts_request_worldmap()
         game_user_wants_to_quit = 1;
     }
 
+    if (multiplayer::networkWorldCaptureSceneryWorldMapRequest()) return;
     scriptState.requests |= SCRIPT_REQUEST_WORLD_MAP;
 }
 

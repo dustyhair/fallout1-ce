@@ -17,7 +17,7 @@ namespace fallout {
 namespace multiplayer {
 
 constexpr std::uint32_t kSnapshotMagic = 0x46434D53;
-constexpr std::uint16_t kSnapshotVersion = 27;
+constexpr std::uint16_t kSnapshotVersion = 28;
 constexpr std::size_t kSnapshotHeaderSize = 28;
 constexpr std::size_t kMaxSnapshotPayloadSize = 512 * 1024;
 constexpr std::size_t kMaxSnapshotActors = 16;
@@ -59,6 +59,13 @@ struct DoorSnapshot {
     bool open = false;
     bool locked = false;
     std::int32_t frame = 0;
+    // Native identity is required when a visited map has removed or added
+    // doors relative to the replica's installed MAP.
+    std::int32_t pid = -1;
+    std::int32_t fid = -1;
+    std::int32_t tile = -1;
+    std::int32_t elevation = -1;
+    std::int32_t rotation = -1;
 };
 
 // Shared mutable state for non-door scenery. Local visibility/selection bits

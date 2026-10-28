@@ -1,5 +1,6 @@
 #include "game/queue.cc"
 
+#include <algorithm>
 #include <cstdio>
 
 namespace fallout {
@@ -12,6 +13,25 @@ static fallout::Object second;
 static fallout::Object added;
 static int calls;
 static int mode;
+static fallout::QueueEventHandle outerHandle;
+static fallout::QueueEventHandle innerHandle;
+static bool dispatchRestored;
+
+static int nestedDispatch(fallout::Object* owner, void*)
+{
+    using namespace fallout;
+    if (owner == &first) {
+        outerHandle = queue_current_event_handle();
+        queue_add(7, &first, nullptr, EVENT_TYPE_POISON);
+        int nestedResult = queue_process();
+        dispatchRestored = nestedResult == 1 && queue_current_event_handle() == outerHandle;
+        queue_add(9, &first, nullptr, EVENT_TYPE_POISON);
+    } else {
+        innerHandle = queue_current_event_handle();
+        queue_add(8, &second, nullptr, EVENT_TYPE_POISON);
+    }
+    return 1;
+}
 
 static int clearOwner(fallout::Object* owner, void*)
 {
@@ -65,8 +85,47 @@ int main()
     queue_clear_type(EVENT_TYPE_POISON, clearOwner);
     bool retainedOrder = calls == 2 && queue_capture_state(state)
         && state.size() == 2 && state[0].owner == &first && state[1].owner == &second;
+    queue_clear();
+
+    set_game_time(1000);
+    queue_add(1, &first, nullptr, EVENT_TYPE_POISON);
+    queue_add(1, &second, nullptr, EVENT_TYPE_POISON);
+    queue_add(5, &added, nullptr, EVENT_TYPE_POISON);
+    std::vector<QueueEventEntry> entries;
+    bool capturedHandles = queue_capture_entries(entries) && entries.size() == 3
+        && std::all_of(entries.begin(), entries.end(), [](const auto& entry) {
+            return entry.enqueueDispatch == 0;
+        });
+    if (!capturedHandles) return 2;
+    auto savedHandler = q_func[EVENT_TYPE_POISON].handlerProc;
+    q_func[EVENT_TYPE_POISON].handlerProc = nestedDispatch;
+    set_game_time(1001);
+    bool nestedHandles = queue_current_event_handle() == 0 && queue_process() == 1
+        && outerHandle == entries[0].handle && innerHandle == entries[1].handle
+        && outerHandle != 0 && innerHandle != 0 && outerHandle != innerHandle
+        && dispatchRestored && queue_current_event_handle() == 0;
+    q_func[EVENT_TYPE_POISON].handlerProc = savedHandler;
+    std::vector<QueueEventEntry> remaining;
+    bool enqueueProvenance = queue_capture_entries(remaining) && remaining.size() == 4
+        && remaining[0].enqueueDispatch == 0
+        && remaining[1].enqueueDispatch == outerHandle
+        && remaining[2].enqueueDispatch == innerHandle
+        && remaining[3].enqueueDispatch == outerHandle;
+    bool exactRemoval = !queue_remove_event(0) && !queue_remove_event(outerHandle)
+        && enqueueProvenance
+        && remaining[0].handle == entries[2].handle && remaining[0].state.owner == &added
+        && queue_remove_event(entries[2].handle) && !queue_remove_event(entries[2].handle)
+        && queue_remove_event(remaining[2].handle) && queue_remove_event(remaining[3].handle);
+    bool freshHandles = queue_capture_entries(entries) && entries.size() == 1
+        && entries[0].enqueueDispatch == outerHandle
+        && queue_capture_state(state) && queue_replace_state(state)
+        && queue_capture_entries(remaining) && remaining.size() == 1
+        && remaining[0].handle != 0 && remaining[0].handle != entries[0].handle
+        && remaining[0].enqueueDispatch == 0
+        && !queue_remove_event(entries[0].handle) && queue_remove_event(remaining[0].handle);
     queue_exit();
-    std::printf("NATIVE_QUEUE_ITERATION next=%d previous=%d rescheduled=%d retained_order=%d\n",
-        nextRemoved, previousRemoved, rescheduled, retainedOrder);
-    return nextRemoved && previousRemoved && rescheduled && retainedOrder ? 0 : 1;
+    std::printf("NATIVE_QUEUE_ITERATION next=%d previous=%d rescheduled=%d retained_order=%d nested_handles=%d enqueue_provenance=%d exact_removal=%d fresh_handles=%d\n",
+        nextRemoved, previousRemoved, rescheduled, retainedOrder, nestedHandles, enqueueProvenance, exactRemoval, freshHandles);
+    return nextRemoved && previousRemoved && rescheduled && retainedOrder && nestedHandles
+        && enqueueProvenance && exactRemoval && freshHandles ? 0 : 1;
 }

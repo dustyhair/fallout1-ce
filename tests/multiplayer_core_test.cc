@@ -135,7 +135,7 @@ WorldSnapshot sampleSnapshot()
     snapshot.critters[0].damageLastTurn = 5;
     snapshot.critters[0].whoHitMeId = EntityId { 2 };
     snapshot.doors = {
-        DoorSnapshot { EntityId { 9 }, true, false, 5 },
+        DoorSnapshot { EntityId { 9 }, true, false, 5, 0x02000001, 0x02000001, 20010, 0, 0 },
     };
     snapshot.scenery = {
         ScenerySnapshot { EntityId { 13 }, 0x02000001, 0x02000002, 20108, 0, 2, 1, 0x10, 2, 1000, 7, 8 },
@@ -2573,6 +2573,31 @@ void testSnapshotNativeDescriptorValidation()
         "checksum-valid critter cannot become item art");
     rejectChecksumValidField(critter, 8, HEX_GRID_SIZE, SnapshotError::InvalidCritterState,
         "checksum-valid critter cannot leave the native hex grid");
+
+    WorldSnapshot door = empty;
+    door.doors.push_back(sampleSnapshot().doors.front());
+    expect(encodeSnapshot(door, packet) == SnapshotError::None,
+        "native door descriptors encode");
+    auto decodedDoor = decodeSnapshot(packet);
+    Packet reencodedDoor;
+    expect(decodedDoor && encodeSnapshot(decodedDoor.snapshot, reencodedDoor) == SnapshotError::None
+            && packet == reencodedDoor,
+        "door descriptor decode and re-encode is byte identical");
+    for (auto field : { std::pair<std::size_t, std::uint32_t> { 12, 0x01000001 },
+             { 16, 0x01000001 }, { 20, HEX_GRID_SIZE }, { 24, 3 }, { 28, 6 } }) {
+        rejectChecksumValidField(door, field.first, field.second, SnapshotError::InvalidDoorState,
+            "checksum-valid malformed door descriptor fails closed");
+    }
+    for (std::size_t bytes = 0; bytes < 20; ++bytes) {
+        auto truncatedDoor = packet;
+        truncatedDoor.resize(kSnapshotHeaderSize + 52 + 12 + bytes);
+        expect(!decodeSnapshot(truncatedDoor), "truncated native door descriptor is rejected");
+    }
+    auto repeatedDoor = door.doors.front();
+    repeatedDoor.entityId = EntityId { repeatedDoor.entityId.value + 100 };
+    door.doors.push_back(repeatedDoor);
+    expect(encodeSnapshot(door, reencodedDoor) == SnapshotError::InvalidDoorState && reencodedDoor.empty(),
+        "distinct door entity IDs cannot share native identity");
 
     WorldSnapshot scenery = empty;
     scenery.scenery.push_back(sampleSnapshot().scenery[0]);
@@ -5975,7 +6000,7 @@ void testSnapshotRoundTripAndRecovery()
                                                         + PC_TRAIT_MAX
                                                         + 15)
         * sizeof(std::uint32_t);
-    expect(packet.size() == kSnapshotHeaderSize + 52 + 2 * (76 + characterBuildWireSize + 32) + 72 + 12 + 48 + 2 * 56 + 6 * 4 + 2 * 36 + 31 * 29 + 15 * 7 + 6 * 4 + 20 + 14 * 4 + 32 + 8 + 4 + 4 + 32,
+    expect(packet.size() == kSnapshotHeaderSize + 52 + 2 * (76 + characterBuildWireSize + 32) + 72 + 32 + 48 + 2 * 56 + 6 * 4 + 2 * 36 + 31 * 29 + 15 * 7 + 6 * 4 + 20 + 14 * 4 + 32 + 8 + 4 + 4 + 32,
         "snapshot packet declares a fixed-width payload");
     expect(packet[0] == 'F' && packet[1] == 'C' && packet[2] == 'M' && packet[3] == 'S', "snapshot magic uses network byte order");
 
@@ -6137,6 +6162,7 @@ void testSnapshotRoundTripAndRecovery()
 
     WorldSnapshot doorDrift = decoded.snapshot;
     doorDrift.doors[0].open = false;
+    doorDrift.doors[0].frame = 0;
     SnapshotDigestResult doorDriftDigest = computeSnapshotDigest(doorDrift);
     expect(firstDivergentSection(authoritativeDigest.digest, doorDriftDigest.digest) == SnapshotSection::Doors, "door drift reports the door section");
 

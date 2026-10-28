@@ -141,6 +141,8 @@ target_sources(${EXECUTABLE_NAME} PRIVATE
 target_include_directories(${EXECUTABLE_NAME} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/generated")
 
 if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
+    set(FALLOUT_NATIVE_TEST_DATA_ROOT "" CACHE PATH
+        "Installed Fallout data directory for native game integration tests")
     add_executable(fallout-agent-control-test
         "src/agent_control_command.cc"
         "tests/agent_control_test.cc"
@@ -199,6 +201,20 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         add_test(NAME native-string-prompt COMMAND fallout-native-string-prompt-test)
 
         if(FALLOUT_ENABLE_MULTIPLAYER)
+            add_executable(fallout-native-firing-feedback-test tests/native_firing_feedback_test.cc)
+            target_include_directories(fallout-native-firing-feedback-test PRIVATE src)
+            target_link_libraries(fallout-native-firing-feedback-test PRIVATE SDL2::SDL2)
+            target_compile_options(fallout-native-firing-feedback-test PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+            target_link_options(fallout-native-firing-feedback-test PRIVATE -Wl,--gc-sections)
+            add_test(NAME native-firing-feedback COMMAND fallout-native-firing-feedback-test)
+
+            add_executable(fallout-native-firing-warning-ui-test tests/native_firing_warning_ui_test.cc src/plib/gnw/rect.cc src/plib/gnw/grbuf.cc)
+            target_include_directories(fallout-native-firing-warning-ui-test PRIVATE src)
+            target_link_libraries(fallout-native-firing-warning-ui-test PRIVATE SDL2::SDL2)
+            target_compile_options(fallout-native-firing-warning-ui-test PRIVATE -UNDEBUG -ffunction-sections -fdata-sections)
+            target_link_options(fallout-native-firing-warning-ui-test PRIVATE -Wl,--gc-sections)
+            add_test(NAME native-firing-warning-ui COMMAND fallout-native-firing-warning-ui-test)
+
             add_executable(fallout-native-targeted-combat-entry-test tests/native_targeted_combat_entry_test.cc)
             target_include_directories(fallout-native-targeted-combat-entry-test PRIVATE src)
             target_link_libraries(fallout-native-targeted-combat-entry-test PRIVATE SDL2::SDL2)
@@ -265,11 +281,32 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
                     "${CMAKE_CURRENT_BINARY_DIR}")
             set_tests_properties(native-map-exit-preflight PROPERTIES TIMEOUT 360)
 
+            add_test(NAME native-exit-gathering
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_exit_gathering.py"
+                    "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(native-exit-gathering PROPERTIES TIMEOUT 360)
+
+            if(FALLOUT_NATIVE_TEST_DATA_ROOT)
+                add_test(NAME native-visited-map-doors
+                    COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_visited_map_doors.py"
+                        "${CMAKE_CURRENT_BINARY_DIR}"
+                        "${FALLOUT_NATIVE_TEST_DATA_ROOT}")
+                set_tests_properties(native-visited-map-doors PROPERTIES TIMEOUT 600)
+            endif()
+
             add_test(NAME native-scenery-timer
                 COMMAND "${Python3_EXECUTABLE}"
                     "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_scenery_timer.py"
                     "${CMAKE_CURRENT_BINARY_DIR}")
             set_tests_properties(native-scenery-timer PROPERTIES TIMEOUT 360)
+
+            add_test(NAME native-scenery-timer-rollback
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_native_scenery_timer_rollback.py"
+                    "${CMAKE_CURRENT_BINARY_DIR}")
+            set_tests_properties(native-scenery-timer-rollback PROPERTIES TIMEOUT 360)
 
             add_test(NAME native-worldmap-disconnect
                 COMMAND "${Python3_EXECUTABLE}"

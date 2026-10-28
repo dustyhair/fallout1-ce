@@ -210,49 +210,121 @@ struct PendingDialogueMapTransition {
 };
 std::optional<PendingDialogueMapTransition> pendingDialogueMapTransition;
 bool scriptedSceneryTransitionInProgress = false;
+class SceneryTimerRollback;
+SceneryTimerRollback* sceneryUseInProgress = nullptr;
 std::optional<MapTransition> capturedSceneryMapTransition;
 struct ShortSceneryTimerContext {
     Object* target;
     Object* actor;
-    int time;
+    QueueEventHandle eventHandle;
     int fixedParam;
+    SceneryTimerRollback* rollback;
 };
 std::optional<ShortSceneryTimerContext> shortSceneryTimerContext;
 
-bool sameQueueEvent(const QueueEventState& first, const QueueEventState& second)
+class ScopedSceneryUse {
+public:
+    explicit ScopedSceneryUse(SceneryTimerRollback& rollback)
+        : previous_(sceneryUseInProgress) { sceneryUseInProgress = &rollback; }
+    ~ScopedSceneryUse() { sceneryUseInProgress = previous_; }
+private:
+    SceneryTimerRollback* previous_;
+};
+
+class ScopedSceneryCapture {
+public:
+    explicit ScopedSceneryCapture(bool enabled)
+        : previous_(scriptedSceneryTransitionInProgress) { scriptedSceneryTransitionInProgress = enabled; }
+    ~ScopedSceneryCapture() { scriptedSceneryTransitionInProgress = previous_; }
+private:
+    bool previous_;
+};
+
+bool newSceneryTimer(const QueueEventEntry& entry, Object* target,
+    const std::vector<QueueEventEntry>& before)
 {
-    return first.time == second.time && first.eventType == second.eventType
-        && first.owner == second.owner && first.payloadCount == second.payloadCount
-        && first.payload == second.payload;
+    const QueueEventState& event = entry.state;
+    if (event.owner != target || event.eventType != EVENT_TYPE_SCRIPT) return false;
+    return std::none_of(before.begin(), before.end(), [&](const auto& old) {
+        return old.handle == entry.handle;
+    });
 }
 
-bool newSceneryTimer(const QueueEventState& event, Object* target,
-    const std::vector<QueueEventState>& before, const std::vector<QueueEventState>& after)
-{
-    if (event.owner != target || event.eventType != EVENT_TYPE_SCRIPT) return false;
-    auto matches = [&](const QueueEventState& candidate) { return sameQueueEvent(event, candidate); };
-    return std::count_if(after.begin(), after.end(), matches)
-        > std::count_if(before.begin(), before.end(), matches);
-}
+class SceneryTimerRollback {
+public:
+    SceneryTimerRollback(Object* target, Object* actor,
+        const std::vector<QueueEventEntry>& before, QueueEventHandle useDispatch)
+        : target_(target), actor_(actor), before_(before), useDispatch_(useDispatch) {}
+    ~SceneryTimerRollback()
+    {
+        if (committed) return;
+        for (QueueEventHandle handle : ownedTimers_) queue_remove_event(handle);
+    }
+    bool claimAdditions(const std::vector<QueueEventEntry>& before, QueueEventHandle dispatch)
+    {
+        std::vector<QueueEventEntry> after;
+        if (!queue_capture_entries(after)) {
+            captureFailed = true;
+            return false;
+        }
+        for (const auto& entry : after) {
+            if (entry.enqueueDispatch == dispatch && newSceneryTimer(entry, target_, before)
+                && std::find(ownedTimers_.begin(), ownedTimers_.end(), entry.handle) == ownedTimers_.end()) {
+                ownedTimers_.push_back(entry.handle);
+            }
+        }
+        return true;
+    }
+    bool owns(QueueEventHandle handle) const
+    {
+        return std::find(ownedTimers_.begin(), ownedTimers_.end(), handle) != ownedTimers_.end();
+    }
+    bool observeDispatch(QueueEventHandle handle, QueueEventHandle enqueueDispatch)
+    {
+        // A consumed child no longer appears in a queue snapshot. Remember
+        // its ancestry while dispatching so its future work stays owned.
+        bool owned = owns(handle)
+            || (std::none_of(before_.begin(), before_.end(), [&](const auto& entry) {
+                    return entry.handle == handle;
+                })
+                && (enqueueDispatch == useDispatch_
+                    || std::find(actionDispatches_.begin(), actionDispatches_.end(), enqueueDispatch)
+                        != actionDispatches_.end()));
+        if (owned) actionDispatches_.push_back(handle);
+        return owned;
+    }
+    Object* actor() const { return actor_; }
+    bool committed = false;
+    bool captureFailed = false;
+    bool requestedWorldMap = false;
+private:
+    Object* target_;
+    Object* actor_;
+    const std::vector<QueueEventEntry>& before_;
+    QueueEventHandle useDispatch_;
+    std::vector<QueueEventHandle> ownedTimers_;
+    std::vector<QueueEventHandle> actionDispatches_;
+};
 
 // Stock manholes defer move_to(dude_obj) by two ticks. Resolve that short native
 // action before its command's acting-player scope and placement transaction end.
 bool resolveShortSceneryTimer(Object* actor, Object* target,
-    const std::vector<QueueEventState>& before)
+    SceneryTimerRollback& rollback)
 {
-    std::vector<QueueEventState> after;
-    if (!queue_capture_state(after)) return false;
-    const QueueEventState* selected = nullptr;
-    for (const auto& event : after) {
-        if (newSceneryTimer(event, target, before, after)
+    std::vector<QueueEventEntry> after;
+    if (!queue_capture_entries(after)) return false;
+    const QueueEventEntry* selected = nullptr;
+    for (const auto& entry : after) {
+        const QueueEventState& event = entry.state;
+        if (rollback.owns(entry.handle)
             && event.payloadCount == 2 && event.payload[0] == target->sid
             && event.time >= game_time()
             && static_cast<long long>(event.time) - game_time() <= 10
-            && (selected == nullptr || event.time < selected->time)) selected = &event;
+            && (selected == nullptr || event.time < selected->state.time)) selected = &entry;
     }
     if (selected == nullptr) return true;
-    int deadline = selected->time;
-    shortSceneryTimerContext = ShortSceneryTimerContext { target, actor, deadline, selected->payload[1] };
+    int deadline = selected->state.time;
+    shortSceneryTimerContext = ShortSceneryTimerContext { target, actor, selected->handle, selected->state.payload[1], &rollback };
     bool previousSceneryScope = scriptedSceneryTransitionInProgress;
     scriptedSceneryTransitionInProgress = false;
     bool completed = true;
@@ -274,37 +346,8 @@ bool resolveShortSceneryTimer(Object* actor, Object* target,
     }
     scriptedSceneryTransitionInProgress = previousSceneryScope;
     shortSceneryTimerContext.reset();
-    return completed && game_time() >= deadline;
+    return completed && !rollback.captureFailed && game_time() >= deadline;
 }
-
-class SceneryTimerRollback {
-public:
-    SceneryTimerRollback(Object* target, const std::vector<QueueEventState>& before)
-        : target_(target), before_(before) {}
-    ~SceneryTimerRollback()
-    {
-        if (committed) return;
-        std::vector<QueueEventState> current;
-        if (!queue_capture_state(current)) return;
-        auto remaining = before_;
-        std::vector<QueueEventState> retained;
-        for (const auto& event : current) {
-            if (event.owner == target_ && event.eventType == EVENT_TYPE_SCRIPT) {
-                auto old = std::find_if(remaining.begin(), remaining.end(), [&](const auto& candidate) {
-                    return sameQueueEvent(event, candidate);
-                });
-                if (old == remaining.end()) continue;
-                remaining.erase(old);
-            }
-            retained.push_back(event);
-        }
-        if (retained.size() != current.size()) queue_replace_state(retained);
-    }
-    bool committed = false;
-private:
-    Object* target_;
-    const std::vector<QueueEventState>& before_;
-};
 struct PendingRestProposal {
     std::int32_t minutes = 0;
     PlayerId proposer;
@@ -856,6 +899,12 @@ bool validateSnapshotPrototypes(const WorldSnapshot& snapshot)
         }
         return true;
     };
+    for (const DoorSnapshot& door : snapshot.doors) {
+        Proto* prototype = nullptr;
+        if (!available(door.pid, OBJ_TYPE_SCENERY, "doors")
+            || proto_ptr(door.pid, &prototype) != 0
+            || prototype->scenery.type != SCENERY_TYPE_DOOR) return false;
+    }
     for (const CritterSnapshot& critter : snapshot.critters) {
         if (!available(critter.pid, OBJ_TYPE_CRITTER, "critters")) return false;
     }
@@ -938,6 +987,7 @@ struct SnapshotReconciliationPlan {
         int capacity;
     };
     std::vector<InventoryStorage> inventories;
+    bool reconstructDoors = false;
     bool reconstructScenery = false;
     bool reconstructCritters = false;
 
@@ -1240,8 +1290,9 @@ bool validateSnapshotObjectFrames(const WorldSnapshot& snapshot, const SnapshotR
     // frame-zero object, which will be allocated only after art preflight.
     for (const DoorSnapshot& state : snapshot.doors) {
         Object* door = plan.find(state.entityId);
-        if (door == nullptr || !obj_is_a_portal(door) || state.open != (state.frame != 0)
-            || !validateRequiredObjectFrame(door->fid, state.frame, state.entityId, "doors")) return false;
+        if ((door != nullptr && (!obj_is_a_portal(door) || door->pid != state.pid))
+            || state.open != (state.frame != 0)
+            || !validateRequiredObjectFrame(state.fid, state.frame, state.entityId, "doors")) return false;
     }
     for (const ScenerySnapshot& state : snapshot.scenery) {
         Object* matched = plan.find(state.entityId);
@@ -1300,19 +1351,50 @@ SnapshotReconciliationPlan::~SnapshotReconciliationPlan()
     }
 }
 
-void selectSnapshotBodies(const WorldSnapshot& snapshot, SnapshotReconciliationPlan& plan)
+bool snapshotDoorLayoutMatches(const WorldSnapshot& snapshot)
 {
+    if (snapshot.doors.size() != worldDoors.size()) return false;
+    for (std::size_t index = 0; index < snapshot.doors.size(); ++index) {
+        const DoorSnapshot& state = snapshot.doors[index];
+        const Object* door = worldDoors[index].second;
+        if (door == nullptr || door->pid != state.pid
+            || door->tile != state.tile || door->elevation != state.elevation) return false;
+    }
+    return true;
+}
+
+bool selectSnapshotBodies(const WorldSnapshot& snapshot, SnapshotReconciliationPlan& plan)
+{
+    plan.reconstructDoors = networkWorldReplicaSessionActive() && !snapshotDoorLayoutMatches(snapshot);
     plan.reconstructScenery = networkWorldReplicaSessionActive() && snapshotSceneryLayoutMismatch(snapshot);
     plan.reconstructCritters = snapshot.critters.size() != worldCritters.size() || !validateCritterState(snapshot);
     plan.orderedItems = orderSnapshotItems(snapshot);
     plan.objects.reserve(snapshot.actors.size() + snapshot.doors.size()
         + snapshot.scenery.size() + snapshot.critters.size() + snapshot.items.size());
-    plan.created.reserve(snapshot.scenery.size() + snapshot.critters.size() + snapshot.items.size());
+    plan.created.reserve(snapshot.doors.size() + snapshot.scenery.size() + snapshot.critters.size() + snapshot.items.size());
     for (const ActorSnapshot& state : snapshot.actors) {
         plan.objects.emplace(state.entityId, session.entities().findObject(state.entityId));
     }
+    std::unordered_set<Object*> usedDoors;
     for (std::size_t index = 0; index < snapshot.doors.size(); ++index) {
-        plan.objects.emplace(snapshot.doors[index].entityId, worldDoors[index].second);
+        const DoorSnapshot& state = snapshot.doors[index];
+        Object* matched = nullptr;
+        if (plan.reconstructDoors) {
+            // Portal identity is its native prototype and exact placement.
+            // Never guess from an entity ID or a sole prototype match.
+            for (const auto& entry : worldDoors) {
+                Object* candidate = entry.second;
+                if (candidate != nullptr && candidate->pid == state.pid
+                    && candidate->tile == state.tile && candidate->elevation == state.elevation) {
+                    if (matched != nullptr) return false;
+                    matched = candidate;
+                }
+            }
+        } else {
+            matched = worldDoors[index].second;
+        }
+        if (matched != nullptr && !usedDoors.insert(matched).second) return false;
+        plan.objects.emplace(state.entityId, matched);
     }
     std::unordered_set<Object*> usedScenery;
     for (std::size_t index = 0; index < snapshot.scenery.size(); ++index) {
@@ -1340,6 +1422,7 @@ void selectSnapshotBodies(const WorldSnapshot& snapshot, SnapshotReconciliationP
         if (matched != nullptr) usedItems.insert(matched);
         plan.objects.emplace(state->entityId, matched);
     }
+    return true;
 }
 
 bool stageSnapshotBodies(const WorldSnapshot& snapshot, SnapshotReconciliationPlan& plan)
@@ -1358,6 +1441,10 @@ bool stageSnapshotBodies(const WorldSnapshot& snapshot, SnapshotReconciliationPl
         plan.objects.at(id) = object;
         return true;
     };
+    for (const DoorSnapshot& state : snapshot.doors) {
+        if (!create(state.entityId, state.pid, OBJ_TYPE_SCENERY)
+            || !obj_is_a_portal(plan.find(state.entityId))) return false;
+    }
     for (const ScenerySnapshot& state : snapshot.scenery) {
         if (!create(state.entityId, state.pid, OBJ_TYPE_SCENERY)) return false;
     }
@@ -1396,6 +1483,11 @@ bool stageSnapshotBodies(const WorldSnapshot& snapshot, SnapshotReconciliationPl
     // Move only newly created bodies. obj_move_to_tile reuses their creation
     // node and reports failure; obj_attempt_placement discards that result.
     std::unordered_set<Object*> staged(plan.created.begin(), plan.created.end());
+    for (const DoorSnapshot& state : snapshot.doors) {
+        Object* object = plan.find(state.entityId);
+        if (staged.count(object) != 0
+            && obj_move_to_tile(object, state.tile, state.elevation, nullptr) == -1) return false;
+    }
     for (const ScenerySnapshot& state : snapshot.scenery) {
         Object* object = plan.find(state.entityId);
         if (staged.count(object) != 0
@@ -3075,19 +3167,32 @@ public:
         }
 
         int oldMapElevation = map_elevation;
-        std::vector<QueueEventState> previousQueue;
-        if (!queue_capture_state(previousQueue)) return execution;
-        SceneryTimerRollback timerRollback(target, previousQueue);
+        std::vector<QueueEventEntry> previousQueue;
+        if (!queue_capture_entries(previousQueue)) return execution;
+        QueueEventHandle useDispatch = queue_current_event_handle();
+        SceneryTimerRollback timerRollback(target, actor, previousQueue, useDispatch);
         capturedSceneryMapTransition.reset();
         scriptedSceneryTransitionInProgress = true;
-        int useResult = obj_use(actor, target);
+        int useResult;
+        {
+            ScopedSceneryUse useScope(timerRollback);
+            useResult = obj_use(actor, target);
+        }
+        // Claim the interaction's additions before processing ambient timers.
+        // Later callbacks on the same scenery retain their own future work.
+        if (!timerRollback.claimAdditions(previousQueue, useDispatch)) useResult = -1;
         if (useResult != -1 && !capturedSceneryMapTransition.has_value()
-            && !resolveShortSceneryTimer(actor, target, previousQueue)) useResult = -1;
+            && !resolveShortSceneryTimer(actor, target, timerRollback)) useResult = -1;
         scriptedSceneryTransitionInProgress = false;
         std::optional<MapTransition> requestedTransition = capturedSceneryMapTransition;
         capturedSceneryMapTransition.reset();
-        bool requestedWorldMap = scripts_take_worldmap_request();
+        bool requestedWorldMap = timerRollback.requestedWorldMap;
         if (useResult == -1) {
+            // A later event at the same deadline can interrupt after the
+            // scenery callback moved its actor. Rejection must undo that
+            // placement, while preserving native clock and event effects.
+            applyPlayerPlacementRoster(previous);
+            if (map_elevation != oldMapElevation) map_set_elevation(oldMapElevation);
             return execution;
         }
 
@@ -5583,14 +5688,45 @@ bool networkWorldRunSceneryTransitionTimer(Object* owner, int scriptId, int fixe
     if (!shortSceneryTimerContext.has_value()
         || shortSceneryTimerContext->target != owner
         || owner == nullptr || owner->sid != scriptId
-        || shortSceneryTimerContext->time != game_time()
+        || shortSceneryTimerContext->eventHandle == 0
+        || shortSceneryTimerContext->eventHandle != queue_current_event_handle()
         || shortSceneryTimerContext->fixedParam != fixedParam) return false;
     Object* actor = shortSceneryTimerContext->actor;
     ScopedActorPlayerContext acting(actor);
-    bool previous = scriptedSceneryTransitionInProgress;
-    scriptedSceneryTransitionInProgress = true;
+    ScopedSceneryCapture capture(true);
     exec_script_proc(scriptId, SCRIPT_PROC_TIMED);
-    scriptedSceneryTransitionInProgress = previous;
+    return true;
+}
+
+int networkWorldDispatchSceneryQueueEvent(Object* owner, void* data,
+    QueueEventHandler* handler, QueueEventHandle enqueueDispatch)
+{
+    SceneryTimerRollback* rollback = sceneryUseInProgress != nullptr ? sceneryUseInProgress
+        : shortSceneryTimerContext.has_value() ? shortSceneryTimerContext->rollback : nullptr;
+    if (rollback == nullptr) return handler(owner, data);
+
+    QueueEventHandle dispatch = queue_current_event_handle();
+    bool actionOwned = rollback->observeDispatch(dispatch, enqueueDispatch);
+    Object* actor = actionOwned ? rollback->actor()
+        : session.entities().findObject(session.playerActorId(kHostPlayerId));
+    ScopedActorPlayerContext acting(actor);
+    ScopedSceneryCapture capture(actionOwned);
+    std::vector<QueueEventEntry> before;
+    if (actionOwned && !queue_capture_entries(before)) {
+        rollback->captureFailed = true;
+        return 1;
+    }
+    int result = handler(owner, data);
+    if (actionOwned) rollback->claimAdditions(before, dispatch);
+    return result;
+}
+
+bool networkWorldCaptureSceneryWorldMapRequest()
+{
+    SceneryTimerRollback* rollback = sceneryUseInProgress != nullptr ? sceneryUseInProgress
+        : shortSceneryTimerContext.has_value() ? shortSceneryTimerContext->rollback : nullptr;
+    if (rollback == nullptr || !scriptedSceneryTransitionInProgress) return false;
+    rollback->requestedWorldMap = true;
     return true;
 }
 
@@ -6999,9 +7135,9 @@ bool networkWorldRunEngineAuthoritySmokeTest(EngineExecutionProbeCounts& counts)
     incompatibleMapGlobals.mapLocalVariables.push_back(123456);
     if (!rejectsWithoutMutation(incompatibleMapGlobals, "map_globals_before_local_resize")) return false;
     WorldSnapshot incompatibleDoors = rejectionBaseline;
-    incompatibleDoors.doors.pop_back();
+    incompatibleDoors.doors.back().pid = 0x020FFFFF;
     incompatibleDoors.mapLocalVariables.push_back(123456);
-    if (!rejectsWithoutMutation(incompatibleDoors, "doors_before_local_resize")) return false;
+    if (!rejectsWithoutMutation(incompatibleDoors, "invalid_door_before_local_resize")) return false;
     WorldSnapshot expandedLocals = rejectionBaseline;
     expandedLocals.mapLocalVariables.push_back(123456);
     std::vector<std::uint8_t> expandedPacket;
@@ -11610,13 +11746,13 @@ std::uint32_t networkWorldPhaseRevision()
     return session.phaseRevision();
 }
 
-std::optional<EntityId> networkWorldReadyLocalExitGrid()
+std::optional<ExitGatheringState> networkWorldExitGatheringState(PlayerId playerId)
 {
     if (!session.isActive() || session.phase() != SessionPhase::Exploration) {
         return std::nullopt;
     }
-    Object* actor = localPlayerActor();
-    if (actor == nullptr || anim_busy(actor) == -1) {
+    Object* actor = session.entities().findObject(session.playerActorId(playerId));
+    if (actor == nullptr) {
         return std::nullopt;
     }
     for (const auto& entry : worldExitGrids) {
@@ -11635,21 +11771,27 @@ std::optional<EntityId> networkWorldReadyLocalExitGrid()
                 destinationRotation)) {
             continue;
         }
-        bool ready = true;
-        for (PlayerId playerId : session.players().playerIds()) {
-            Object* playerActor = session.entities().findObject(session.playerActorId(playerId));
+        ExitGatheringState gathering { entry.first, {} };
+        for (PlayerId participant : session.players().playerIds()) {
+            Object* playerActor = session.entities().findObject(session.playerActorId(participant));
             if (playerActor == nullptr
                 || playerActor->elevation != exitGrid->elevation
                 || tile_dist(playerActor->tile, exitGrid->tile) > 4) {
-                ready = false;
-                break;
+                gathering.missingPlayers.push_back(participant);
             }
         }
-        if (ready) {
-            return entry.first;
-        }
+        return gathering;
     }
     return std::nullopt;
+}
+
+std::optional<EntityId> networkWorldReadyLocalExitGrid()
+{
+    Object* actor = localPlayerActor();
+    if (actor == nullptr || anim_busy(actor) == -1) return std::nullopt;
+    auto gathering = networkWorldExitGatheringState(localPlayerId());
+    return gathering.has_value() && gathering->missingPlayers.empty()
+        ? std::optional<EntityId> { gathering->exitId } : std::nullopt;
 }
 
 bool networkWorldIsWorldMapExitGrid(EntityId exitId)
@@ -11713,6 +11855,17 @@ std::optional<PlayerId> networkWorldPendingWorldMapProposer()
     const PlayerCharacterState* proposer = session.players().findByActor(
         pendingWorldMapProposal->proposerActorId);
     return proposer != nullptr ? std::optional<PlayerId> { proposer->id } : std::nullopt;
+}
+
+std::vector<PlayerId> networkWorldWorldMapReadyPlayers()
+{
+    std::vector<PlayerId> ready;
+    if (worldMode != NetworkLaunchMode::Host
+        || !networkWorldPendingWorldMapProposer().has_value()) return ready;
+    for (PlayerId playerId : session.players().playerIds()) {
+        if (pendingWorldMapProposal->readyPlayers.count(playerId) != 0) ready.push_back(playerId);
+    }
+    return ready;
 }
 
 bool networkWorldWorldMapTravelApproved()
@@ -12091,6 +12244,11 @@ bool networkWorldCaptureSnapshot(EventSequence lastIncludedEvent, WorldSnapshot&
             obj_is_open(door) != 0,
             obj_is_locked(door),
             door->frame,
+            door->pid,
+            door->fid,
+            door->tile,
+            door->elevation,
+            door->rotation,
         });
     }
     for (const auto& entry : worldItems) {
@@ -12218,12 +12376,13 @@ bool networkWorldApplySnapshot(const WorldSnapshot& snapshot, bool preserveMovem
             snapshot.mapId);
         return false;
     }
-    // Map globals and static doors must match the authoritative target map.
-    // Check them before resizing locals, which may free or expand native data.
+    // Map globals must match the authoritative target map. Replicas reconcile
+    // doors by validated native descriptors, as they already do for scenery.
+    // Authority must retain its exact native layout.
     // Loading a different map above remains a separate rollback boundary.
     if (session.isActive() && snapshotError == SnapshotError::None
         && (!validateMapGlobalVariables(snapshot)
-            || snapshot.doors.size() != worldDoors.size()
+            || (!networkWorldReplicaSessionActive() && !snapshotDoorLayoutMatches(snapshot))
             || (!networkWorldReplicaSessionActive() && snapshot.scenery.size() != worldScenery.size()))) {
         std::fprintf(stderr,
             "Multiplayer snapshot map layout rejected before local resize: map_globals=%zu/%d doors=%zu/%zu scenery=%zu/%zu.\n",
@@ -12233,7 +12392,7 @@ bool networkWorldApplySnapshot(const WorldSnapshot& snapshot, bool preserveMovem
     }
     SnapshotReconciliationPlan reconciliation;
     if (session.isActive() && snapshotError == SnapshotError::None) {
-        selectSnapshotBodies(snapshot, reconciliation);
+        if (!selectSnapshotBodies(snapshot, reconciliation)) return false;
     }
     if (session.isActive() && snapshotError == SnapshotError::None
         && !validateSnapshotCritterFrames(snapshot, reconciliation)) {
@@ -12247,6 +12406,12 @@ bool networkWorldApplySnapshot(const WorldSnapshot& snapshot, bool preserveMovem
         && !stageSnapshotBodies(snapshot, reconciliation)) {
         std::fprintf(stderr, "Multiplayer snapshot native creation or placement failed before reconciliation.\n");
         return false;
+    }
+    if (session.isActive() && snapshotError == SnapshotError::None) {
+        std::unordered_set<Object*> selectedBodies;
+        for (const auto& entry : reconciliation.objects) {
+            if (entry.second == nullptr || !selectedBodies.insert(entry.second).second) return false;
+        }
     }
     PreparedQueueEvents preparedTimers;
     std::vector<Object*> preparedTimerOwners;
@@ -12264,7 +12429,7 @@ bool networkWorldApplySnapshot(const WorldSnapshot& snapshot, bool preserveMovem
     bool variablesValid = validateVariableState(snapshot);
     if (!session.isActive()
         || snapshotError != SnapshotError::None
-        || snapshot.doors.size() != worldDoors.size()
+        || (!networkWorldReplicaSessionActive() && !snapshotDoorLayoutMatches(snapshot))
         || (!networkWorldReplicaSessionActive() && snapshot.scenery.size() != worldScenery.size())
         || !variablesValid) {
         std::fprintf(stderr,
@@ -12287,6 +12452,43 @@ bool networkWorldApplySnapshot(const WorldSnapshot& snapshot, bool preserveMovem
         pendingScriptedNpcBarter.reset();
     }
     reconciliation.commit();
+    bool doorLightChanged = reconciliation.reconstructDoors;
+    if (reconciliation.reconstructDoors) {
+        // The full authoritative set determines native door lifetime. Match or
+        // stage every retained body before removing any stale installed door.
+        auto localDoors = worldDoors;
+        std::vector<std::pair<EntityId, Object*>> reconstructed;
+        std::unordered_set<Object*> retained;
+        reconstructed.reserve(snapshot.doors.size());
+        for (const DoorSnapshot& state : snapshot.doors) {
+            Object* matched = reconciliation.find(state.entityId);
+            if (!session.entities().findEntity(matched).has_value()
+                && !session.registerWorldObject(matched)) return false;
+            auto entityId = session.entities().findEntity(matched);
+            if (!entityId.has_value()) return false;
+            retained.insert(matched);
+            reconstructed.emplace_back(*entityId, matched);
+        }
+        for (const auto& entry : localDoors) {
+            if (retained.count(entry.second) == 0) {
+                // Item reconciliation still needs these native item bodies.
+                while (entry.second->data.inventory.length > 0) {
+                    InventoryItem item = entry.second->data.inventory.items[0];
+                    if (item_remove_mult(entry.second, item.item, item.quantity) != 0) return false;
+                }
+                // Replica lifetime changes must not execute a native DESTROY
+                // script. The authoritative queue replaces local timers below.
+                if (entry.second->sid != -1) {
+                    scr_remove(entry.second->sid);
+                    entry.second->sid = -1;
+                }
+                session.entities().unregisterEntity(entry.first);
+                entry.second->flags &= ~OBJECT_NO_REMOVE;
+                if (obj_erase_object(entry.second, nullptr) != 0) return false;
+            }
+        }
+        worldDoors = std::move(reconstructed);
+    }
     bool sceneryLayoutMismatch = reconciliation.reconstructScenery;
     if (snapshot.phase != SessionPhase::Exploration) {
         for (const auto& entry : theftAccess) activeLootTargets.erase(entry.first);
@@ -12399,6 +12601,7 @@ bool networkWorldApplySnapshot(const WorldSnapshot& snapshot, bool preserveMovem
         Object* door = session.entities().findObject(doorState.entityId);
         if (door == nullptr
             || !obj_is_a_portal(door)
+            || door->pid != doorState.pid
             || doorState.open != (doorState.frame != 0)) {
             std::fprintf(stderr,
                 "Multiplayer snapshot door preflight failed: entity=%u found=%d portal=%d open=%d frame=%d.\n",
@@ -12608,13 +12811,30 @@ bool networkWorldApplySnapshot(const WorldSnapshot& snapshot, bool preserveMovem
     }
     for (const DoorSnapshot& doorState : snapshot.doors) {
         Object* door = session.entities().findObject(doorState.entityId);
-        Rect dirtyRect;
-        if (obj_set_frame(door, doorState.frame, &dirtyRect) == -1
+        Rect dirtyRect {};
+        if (((door->tile != doorState.tile || door->elevation != doorState.elevation)
+                && obj_move_to_tile(door, doorState.tile, doorState.elevation, &dirtyRect) == -1)
+            || (door->rotation != doorState.rotation && obj_set_rotation(door, doorState.rotation, &dirtyRect) == -1)
+            || (door->fid != doorState.fid && obj_change_fid(door, doorState.fid, &dirtyRect) == -1)
+            || obj_set_frame(door, doorState.frame, &dirtyRect) == -1
             || (doorState.locked ? obj_lock(door) : obj_unlock(door)) == -1) {
             std::fprintf(stderr, "Multiplayer snapshot failed door application.\n");
             return false;
         }
+        unsigned int previousFlags = door->flags;
+        if (doorState.open) {
+            door->data.scenery.door.openFlags |= 1;
+            door->flags |= OBJECT_OPEN_DOOR;
+        } else {
+            door->data.scenery.door.openFlags &= ~1;
+            door->flags &= ~OBJECT_OPEN_DOOR;
+        }
+        doorLightChanged = doorLightChanged || previousFlags != door->flags;
         tile_refresh_rect(&dirtyRect, door->elevation);
+    }
+    if (doorLightChanged) {
+        obj_rebuild_all_light();
+        tile_refresh_display();
     }
     for (const ScenerySnapshot& sceneryState : snapshot.scenery) {
         Object* scenery = session.entities().findObject(sceneryState.entityId);

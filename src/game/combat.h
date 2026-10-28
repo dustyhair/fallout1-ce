@@ -50,13 +50,15 @@ void combat_display(Attack* attack);
 void combat_anim_begin();
 void combat_anim_finished();
 int combat_check_bad_shot(Object* attacker, Object* defender, int hitMode, bool aiming, bool checkActionPoints = true);
-bool combat_to_hit(Object* target, int* accuracy);
+// Optional hover feedback observes the first intervening player on a valid
+// ranged/throw path. It does not predict stray shots or change the hit chance.
+bool combat_to_hit(Object* target, int* accuracy, Object** playerObstruction = nullptr);
 void combat_attack_this(Object* a1);
 int combat_select_hit_location(Object* target, int* location, int hitMode);
 void combat_outline_on();
 void combat_outline_off();
 void combat_highlight_change();
-bool combat_is_shot_blocked(Object* a1, int from, int to, Object* a4, int* a5);
+bool combat_is_shot_blocked(Object* a1, int from, int to, Object* a4, int* a5, Object** playerObstruction = nullptr);
 int combat_player_knocked_out_by();
 int combat_explode_scenery(Object* a1, Object* a2);
 void combat_delete_critter(Object* obj);

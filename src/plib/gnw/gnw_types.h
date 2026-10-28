@@ -22,6 +22,9 @@ typedef enum WindowFlags {
     // Draggable?
     WINDOW_FLAG_0x80 = 0x80,
     WINDOW_MANAGED = 0x100,
+    // Solid-color overlays need no random texture origin. Keep them from
+    // consuming the RNG also used to seed native gameplay rolls.
+    WINDOW_FIXED_TEXTURE_OFFSETS = 0x200,
 } WindowFlags;
 
 typedef enum ButtonFlags {

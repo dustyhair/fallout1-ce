@@ -258,6 +258,9 @@ bool backgroundProcessRegistered = false;
 bool lobbyStarted = false;
 bool smokeTestEnabled = false;
 std::optional<PlayerId> announcedWorldMapProposer;
+std::vector<PlayerId> announcedWorldMapReadyPlayers;
+std::string announcedLocalIdentity;
+std::string announcedExitGathering;
 enum class SmokeScenario {
     Movement,
     Door,
@@ -906,6 +909,69 @@ std::string playerLabel(PlayerId playerId)
     return playerId == kHostPlayerId ? "HOST" : "GUEST";
 }
 
+std::string playerDisplayLabel(PlayerId playerId)
+{
+    return "P" + std::to_string(playerId.value) + " " + networkRuntimePlayerName(playerId);
+}
+
+std::string playerNumberList(const std::vector<PlayerId>& players)
+{
+    std::string result;
+    for (PlayerId player : players) {
+        if (!result.empty()) result += ", ";
+        result += "P" + std::to_string(player.value);
+    }
+    return result;
+}
+
+void presentPartyReadiness()
+{
+    if (!networkWorldActive() || networkWorldPhase() != SessionPhase::Exploration) {
+        announcedExitGathering.clear();
+        return;
+    }
+    PlayerId local = networkRuntimePresentedPlayerId();
+    if (networkWorldPlayerActor(local) == nullptr) return;
+    std::string identity = playerDisplayLabel(local);
+    if (identity != announcedLocalIdentity) {
+        announcedLocalIdentity = identity;
+        std::string message = "You are " + identity + ".";
+        display_print(message.data());
+    }
+
+    std::optional<ExitGatheringState> waiting;
+    PlayerId source;
+    for (PlayerId player : networkWorldPlayerIds()) {
+        auto gathering = networkWorldExitGatheringState(player);
+        if (!gathering.has_value()) continue;
+        // A ready exit will be submitted by its actor. Do not ask the party
+        // to gather at a different, adjacent grid while that request is sent.
+        if (gathering->missingPlayers.empty()) {
+            announcedExitGathering.clear();
+            return;
+        }
+        if (!waiting.has_value()) {
+            waiting = std::move(gathering);
+            source = player;
+        }
+    }
+    if (!waiting.has_value()) {
+        announcedExitGathering.clear();
+        return;
+    }
+    std::string key = std::to_string(networkWorldPhaseRevision()) + ":"
+        + std::to_string(source.value) + ":"
+        + std::to_string(waiting->exitId.value) + ":"
+        + playerNumberList(waiting->missingPlayers);
+    if (key != announcedExitGathering) {
+        announcedExitGathering = std::move(key);
+        std::string message = "P" + std::to_string(source.value)
+            + " at exit. Gather " + playerNumberList(waiting->missingPlayers)
+            + " within 4 hexes on the same level.";
+        display_print(message.data());
+    }
+}
+
 const CharacterCreationSheet* playerSheet(PlayerId playerId)
 {
     return networkRuntimeSheet(playerId);
@@ -928,7 +994,8 @@ void presentGameChatMessage(const LobbyChatMessage& message, const char* directi
     std::string name = networkRuntimePlayerName(message.playerId);
     agentJournalWriteChat(direction, message.playerId.value, name.c_str(), message.text.c_str());
     std::array<char, 128> monitorText = {};
-    std::snprintf(monitorText.data(), monitorText.size(), "%s: %s", name.c_str(), message.text.c_str());
+    std::snprintf(monitorText.data(), monitorText.size(), "P%u %s: %s",
+        message.playerId.value, name.c_str(), message.text.c_str());
     display_print(monitorText.data());
 
     Object* actor = networkWorldPlayerActor(message.playerId);
@@ -3183,6 +3250,7 @@ void networkRuntimeBackgroundProcess()
                 networkRuntimeSubmitLocalExitGrid(*readyExit);
             }
         }
+        presentPartyReadiness();
         if (smokeNativeCompanion.has_value() && networkWorldPhase() == SessionPhase::Dialogue) {
             const auto* presentation = networkWorldDialoguePresentation();
             auto* talker = playerStateForActor(networkWorldPlayerActor(*smokeNativeCompanion));
@@ -3430,6 +3498,9 @@ bool networkRuntimeConfigure(int argc, char** argv)
     smokeWorldMapEncounter = false;
     smokeWorldMapQueue = false;
     announcedWorldMapProposer.reset();
+    announcedWorldMapReadyPlayers.clear();
+    announcedLocalIdentity.clear();
+    announcedExitGathering.clear();
     for (int index = 1; index < argc; index++) {
         if (argv[index] != nullptr && std::strcmp(argv[index], "--multiplayer-smoke-test") == 0) {
             smokeTestEnabled = true;
@@ -9414,12 +9485,29 @@ bool networkRuntimeHandleGameChatInput(int keyCode)
         // unrelated game input while keeping chat/network processing alive.
         if (networkWorldPhase() == SessionPhase::Dialogue) return true;
     }
-    if (proposer != announcedWorldMapProposer) {
+    std::vector<PlayerId> readyPlayers = networkWorldWorldMapReadyPlayers();
+    if (proposer != announcedWorldMapProposer
+        || (proposer == localPlayerId && launchOptions.mode == NetworkLaunchMode::Host
+            && readyPlayers != announcedWorldMapReadyPlayers)) {
         announcedWorldMapProposer = proposer;
+        announcedWorldMapReadyPlayers = readyPlayers;
         if (proposer.has_value()) {
-            std::string message = *proposer == localPlayerId
-                ? "World-map travel proposed. Waiting for the other player (N withdraws)."
-                : playerLabel(*proposer) + " proposes world-map travel. Y accepts; N declines.";
+            std::vector<PlayerId> waiting;
+            for (PlayerId player : networkWorldPlayerIds()) {
+                if (std::find(readyPlayers.begin(), readyPlayers.end(), player) == readyPlayers.end())
+                    waiting.push_back(player);
+            }
+            std::string message;
+            if (*proposer == localPlayerId) {
+                // Partial approvals are not sent to replicas. Only the host
+                // can name unconfirmed players without inventing peer state.
+                std::string outstanding = launchOptions.mode == NetworkLaunchMode::Host
+                    ? (waiting.empty() ? std::string("the party") : playerNumberList(waiting))
+                    : (configuredPlayers == 2 ? "the other player" : "the other players");
+                message = "Travel proposed. Waiting for " + outstanding + ". N withdraws.";
+            } else {
+                message = playerDisplayLabel(*proposer) + " proposes world-map travel. Y accepts; N declines.";
+            }
             display_print(message.data());
         }
     }
@@ -9443,7 +9531,7 @@ bool networkRuntimeHandleGameChatInput(int keyCode)
     char input[kMaxLobbyChatMessageLength + 2] = {};
     if (win_get_str(input,
             static_cast<int>(kMaxLobbyChatMessageLength),
-            "Say to the other player:",
+            "Say to the party:",
             80,
             80)
         != 0) {
@@ -11197,6 +11285,9 @@ void networkRuntimeStop()
     nextAuthoritativeState = {};
     nextAgentWorldReport = {};
     announcedWorldMapProposer.reset();
+    announcedWorldMapReadyPlayers.clear();
+    announcedLocalIdentity.clear();
+    announcedExitGathering.clear();
 }
 
 } // namespace multiplayer

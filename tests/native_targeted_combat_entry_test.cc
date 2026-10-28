@@ -30,6 +30,10 @@ int make_straight_path(Object*, int, int, StraightPathNode*, Object** found, int
     *found = blocked ? &obstacle : nullptr;
     return 0;
 }
+
+namespace multiplayer {
+PlayerCharacterState* playerStateForActor(const Object*) { return nullptr; }
+} // namespace multiplayer
 } // namespace fallout
 
 int main()

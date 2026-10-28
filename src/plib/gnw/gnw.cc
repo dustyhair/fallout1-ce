@@ -296,8 +296,8 @@ int win_add(int x, int y, int width, int height, int color, int flags)
     w->width = width;
     w->height = height;
     w->flags = flags;
-    w->tx = rand() & 0xFFFE;
-    w->ty = rand() & 0xFFFE;
+    w->tx = (flags & WINDOW_FIXED_TEXTURE_OFFSETS) != 0 ? 0 : rand() & 0xFFFE;
+    w->ty = (flags & WINDOW_FIXED_TEXTURE_OFFSETS) != 0 ? 0 : rand() & 0xFFFE;
 
     if (color == 256) {
         if (GNW_texture == NULL) {

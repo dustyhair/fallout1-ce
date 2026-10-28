@@ -5,8 +5,10 @@
 #include <functional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "game/engine_execution_probe.h"
+#include "game/queue.h"
 #include "game/worldmap.h"
 #include "multiplayer/character_lobby.h"
 #include "multiplayer/command_processor.h"
@@ -99,6 +101,13 @@ bool networkWorldItemUseInProgress();
 bool networkWorldCaptureScriptedMapTransition(const MapTransition& transition);
 Object* networkWorldScriptedSceneryTransitionActor(Object* requestedActor);
 bool networkWorldRunSceneryTransitionTimer(Object* owner, int scriptId, int fixedParam);
+// Isolate actor/capture context and observe causal timer additions only while
+// resolving scenery use. Ordinary native dispatch passes through unchanged.
+int networkWorldDispatchSceneryQueueEvent(Object* owner, void* data,
+    QueueEventHandler* handler, QueueEventHandle enqueueDispatch);
+// Action-owned travel requests stay on the transient scenery transaction;
+// ambient/preexisting native request bits remain for ordinary script handling.
+bool networkWorldCaptureSceneryWorldMapRequest();
 void networkWorldHandleObjectDestroyed(Object* object);
 void networkWorldHandleItemReplacement(Object* removed, Object* replacement);
 void networkWorldHandleItemSplit(Object* original, Object* remainder);
@@ -144,12 +153,21 @@ void networkWorldHostTakeOverWorldMapTravel();
 bool networkWorldSynchronizeEnginePhase();
 SessionPhase networkWorldPhase();
 std::uint32_t networkWorldPhaseRevision();
+struct ExitGatheringState {
+    EntityId exitId;
+    std::vector<PlayerId> missingPlayers;
+};
+// Location diagnostics share exit approval's radius/elevation checks. Idle
+// fidgets do not erase a gathering hint; only approval requires an idle actor.
+std::optional<ExitGatheringState> networkWorldExitGatheringState(PlayerId playerId);
 std::optional<EntityId> networkWorldReadyLocalExitGrid();
 bool networkWorldIsWorldMapExitGrid(EntityId exitId);
 bool networkWorldSharedModalActive();
 bool networkWorldLocalWorldMapController();
 Object* networkWorldWorldMapControllerActor();
 std::optional<PlayerId> networkWorldPendingWorldMapProposer();
+// Approval identities are authority-only; peers receive no partial-vote list.
+std::vector<PlayerId> networkWorldWorldMapReadyPlayers();
 bool networkWorldWorldMapTravelApproved();
 std::optional<std::pair<std::int32_t, std::int32_t>> networkWorldSelectedWorldMapRoute();
 bool networkWorldStopWorldMapRoute();

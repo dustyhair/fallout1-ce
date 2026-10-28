@@ -31,11 +31,25 @@ typedef struct QueueListNode {
     // In-memory identity only; native saves and multiplayer snapshots serialize
     // explicit event fields, not this traversal handle.
     std::uint64_t generation;
+    QueueEventHandle enqueueDispatch;
     void* data;
     struct QueueListNode* next;
 } QueueListNode;
 
 static std::uint64_t nextQueueNodeGeneration = 1;
+static QueueEventHandle currentQueueEventHandle = 0;
+
+class ScopedQueueEventDispatch {
+public:
+    explicit ScopedQueueEventDispatch(QueueEventHandle handle)
+        : previous_(currentQueueEventHandle)
+    {
+        currentQueueEventHandle = handle;
+    }
+    ~ScopedQueueEventDispatch() { currentQueueEventHandle = previous_; }
+private:
+    QueueEventHandle previous_;
+};
 
 static int queue_destroy(Object* obj, void* data);
 static int queue_explode(Object* obj, void* data);
@@ -271,6 +285,7 @@ int queue_load(DB_FILE* stream)
         auto* node = static_cast<QueueListNode*>(mem_malloc(sizeof(QueueListNode)));
         if (node == nullptr) { queue_free_list(loaded); return -1; }
         node->generation = nextQueueNodeGeneration++;
+        node->enqueueDispatch = 0;
         node->owner = nullptr;
         node->data = nullptr;
         node->next = nullptr;
@@ -376,6 +391,7 @@ int queue_add(int delay, Object* obj, void* data, int eventType)
         return -1;
     }
     newQueueListNode->generation = nextQueueNodeGeneration++;
+    newQueueListNode->enqueueDispatch = queue_current_event_handle();
 
     int v1 = game_time();
     int v2 = v1 + delay;
@@ -482,6 +498,28 @@ bool queue_find(Object* owner, int eventType)
     return false;
 }
 
+QueueEventHandle queue_current_event_handle()
+{
+    return currentQueueEventHandle;
+}
+
+bool queue_remove_event(QueueEventHandle handle)
+{
+    if (handle == 0) return false;
+    QueueListNode** link = &queue;
+    while (*link != nullptr) {
+        QueueListNode* node = *link;
+        if (node->generation == handle) {
+            *link = node->next;
+            node->next = nullptr;
+            queue_free_list(node);
+            return true;
+        }
+        link = &node->next;
+    }
+    return false;
+}
+
 // 0x4909E4
 int queue_process()
 {
@@ -505,7 +543,11 @@ int queue_process()
         queue = queueListNode->next;
 
         EventTypeDescription* eventTypeDescription = &(q_func[queueListNode->type]);
-        v1 = eventTypeDescription->handlerProc(queueListNode->owner, queueListNode->data);
+        {
+            ScopedQueueEventDispatch dispatch(queueListNode->generation);
+            v1 = multiplayer::networkWorldDispatchSceneryQueueEvent(queueListNode->owner,
+                queueListNode->data, eventTypeDescription->handlerProc, queueListNode->enqueueDispatch);
+        }
 
         if (eventTypeDescription->freeProc != NULL) {
             eventTypeDescription->freeProc(queueListNode->data);
@@ -582,6 +624,19 @@ int queue_next_time()
     }
 
     return queue->time;
+}
+
+bool queue_capture_entries(std::vector<QueueEventEntry>& entries)
+{
+    entries.clear();
+    std::vector<QueueEventState> states;
+    if (!queue_capture_state(states)) return false;
+    entries.reserve(states.size());
+    std::size_t index = 0;
+    for (QueueListNode* node = queue; node != nullptr; node = node->next) {
+        entries.push_back({ node->generation, node->enqueueDispatch, states[index++] });
+    }
+    return true;
 }
 
 bool queue_capture_state(std::vector<QueueEventState>& state)
@@ -702,6 +757,7 @@ bool PreparedQueueEvents::prepare(const std::vector<QueueEventState>& state)
             return false;
         }
         node->generation = nextQueueNodeGeneration++;
+        node->enqueueDispatch = 0;
         node->time = event.time;
         node->type = event.eventType;
         node->owner = event.owner;

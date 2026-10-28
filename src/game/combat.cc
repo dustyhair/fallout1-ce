@@ -4630,8 +4630,12 @@ int combat_check_bad_shot(Object* attacker, Object* defender, int hitMode, bool 
 }
 
 // 0x423D14
-bool combat_to_hit(Object* target, int* accuracy)
+bool combat_to_hit(Object* target, int* accuracy, Object** playerObstruction)
 {
+    if (playerObstruction != nullptr) {
+        *playerObstruction = nullptr;
+    }
+
     int hitMode;
     bool aiming;
     if (intface_get_attack(&hitMode, &aiming) == -1) {
@@ -4643,6 +4647,14 @@ bool combat_to_hit(Object* target, int* accuracy)
     }
 
     *accuracy = determine_to_hit(obj_dude, target, HIT_LOCATION_UNCALLED, hitMode);
+
+    if (playerObstruction != nullptr) {
+        Object* weapon = item_hit_with(obj_dude, hitMode);
+        int attackType = item_w_subtype(weapon, hitMode);
+        if (attackType == ATTACK_TYPE_RANGED || attackType == ATTACK_TYPE_THROW) {
+            combat_is_shot_blocked(obj_dude, obj_dude->tile, target->tile, target, nullptr, playerObstruction);
+        }
+    }
 
     return true;
 }
@@ -4855,9 +4867,13 @@ void combat_highlight_change()
 }
 
 // 0x4242B4
-bool combat_is_shot_blocked(Object* a1, int from, int to, Object* a4, int* a5)
+bool combat_is_shot_blocked(Object* a1, int from, int to, Object* a4, int* a5, Object** playerObstruction)
 {
     Object* obstacle = a1;
+
+    if (playerObstruction != nullptr) {
+        *playerObstruction = nullptr;
+    }
 
     if (a5 != NULL) {
         *a5 = 0;
@@ -4874,6 +4890,14 @@ bool combat_is_shot_blocked(Object* a1, int from, int to, Object* a4, int* a5)
                 if (obstacle != a4) {
                     *a5 += 1;
                 }
+            }
+
+            // Observe the native path without changing which critters a shot
+            // may pass through, or its existing accuracy penalty.
+            if (playerObstruction != nullptr && *playerObstruction == nullptr
+                && obstacle != a1 && obstacle != a4
+                && multiplayer::playerStateForActor(obstacle) != nullptr) {
+                *playerObstruction = obstacle;
             }
 
             from = obstacle->tile;
