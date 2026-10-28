@@ -21,11 +21,12 @@ be ready before the host starts. See [hosting instructions](hosting-and-limitati
 
 Gameplay wire version is **48**, previously 47. Peers from the two-player
 checkpoint have a different compatibility manifest and are rejected before
-play. Snapshot version is **27** so authoritative actor names accompany their
-builds during replication and recovery. Sidecar version **8** is unchanged and
-already supports repeated player records and native object blobs. Snapshot
-version 26 peers fail compatibility checking before play. The roster pre-game
-protocol has version **1**, with its own compatibility tag and configured count.
+play. Snapshot version is **28** and carries native door identity for visited-map
+reconciliation, along with authoritative actor names and builds. Sidecar version
+**8** is unchanged and already supports repeated player records and native
+object blobs. Older snapshot peers fail compatibility checking before play. The
+roster pre-game protocol has version **1**, with its own compatibility tag and
+configured count.
 
 ## Implemented boundaries
 
@@ -622,8 +623,8 @@ state, so the emptied container persists without duplicating its contents.
 The save driver also accepts `--mixed-presets`. Its real character screens
 select Max Stone, Natalia, Albert and a second Natalia. This exposed a resume
 bug: saved native actors and builds were correct, but replicas and runtime chat
-labels kept the fresh lobby names. Snapshot version 27 now carries each saved
-name with its canonical actor; native replica state, dialogue, chat and roster
+labels kept the fresh lobby names. Snapshot version 27 added each saved name to
+its canonical actor; native replica state, dialogue, chat and roster
 labels use that authoritative identity. Names have a bounded, validated encoding
 and contribute to the actor digest. Old snapshot versions fail compatibility
 checking.
@@ -721,12 +722,40 @@ Take All from the traveler duplicates nothing. The inspector explicitly decodes
 the newly encountered Spear and Iguana-on-a-stick records; unknown prototypes
 remain errors. Its six existing inspection regressions pass.
 
-The current playthrough checkpoint is kept outside scratch at workspace-relative
-`runtimes/Fallout-CE-Four-Player-Playthrough/DATA/SAVEGAME/SLOT06`. Slots four and
-five retain the cleared cave before and after healing. The adjacent `README.txt`
-explains how to resume. Temporary profiles, controllers and screenshots are
-removed; these native progress saves are retained. Shady Sands has not been
-reached yet, and full ordinary campaign completion remains open.
+The subsequent [balance playthrough](four-player-balance-playthrough.md) recovered
+the water chip and repaired the Necropolis pump. The verified continuation is
+kept outside scratch at workspace-relative
+`runtimes/Fallout-CE-Four-Player-Continuation/DATA/SAVEGAME/SLOT10`. Player 2
+delivered the only chip to the Overseer, completed the report and accepted the
+mutant-lab mission. All four are alive at level 5. Independent native inspection
+and a fresh four-client load reproduced the complete actors and inventories.
+The recovered-chip SLOT05 in the original playthrough directory remains
+unchanged. [Post-chip notes](four-player-post-chip-playthrough.md) record the
+checkpoints, rewards, retained combat and remaining balance measurements.
+
+## Native world corrections and feedback
+
+Commit `6148a34` reconciles replica doors by validated native identity when a
+visited save differs from the installed map. Native open-door collision, light
+and shot flags follow the authoritative state. Scripted scenery timers use
+transient queue handles and causal dispatch ownership, preserving unrelated
+callbacks and their future work during rejection. Native save sidecar version 8
+remains compatible with snapshot wire version 28.
+
+Canonical player numbers now appear in identity and chat feedback. Gathering
+hints identify missing players, host travel proposals report outstanding votes,
+and guests receive accurate generic waiting text. Idle fidgets preserve the
+hint while automatic exit approval still waits for animation completion. A
+native targeting tooltip identifies an intervening player without changing hit
+chance, AP or RNG. It does not predict stray shots beyond the target or burst
+spread.
+
+All 28 configured test gates and the queue AddressSanitizer probe passed on the
+integrated build. Native four-client UI checks covered the feedback, including
+35 seconds of stationary fidgets and automatic exit deferral. The ordinary
+campaign also completed the previously blocked visited-map return to Vault 13.
+Generic scenery use still requires the working host path; it has no
+authenticated guest command.
 
 ## Remaining acceptance
 
@@ -735,12 +764,13 @@ native ID reconciliation. Three- and four-player travel followed by disk save/lo
 now passes without widening transient-helper exceptions or disabling strict
 script/identity checks.
 
-Four-player ordinary campaign completion is still open. Continue from the
-cleared first wasteland encounter into town dialogue and simultaneous voting,
-quest reward flows, further loot rotation, companion recruitment and unclassified
-content scripts with all four players. Exercise further rest and interrupted
-save/reconnect cases beyond this entrance session. Check every peer's digest and
-rule counters across those boundaries.
+Four-player ordinary campaign completion is still open. Continue beyond the
+chip return into the mutant-lab storyline, companion recruitment, later reward
+flows and unclassified content scripts with all four players. Exercise further
+rest and interrupted save/reconnect cases. Check every peer's digest and rule
+counters across those boundaries. Balance conclusions still need mixed builds
+and responsive human play, beyond the four Max Stone characters under serial
+control used for this campaign.
 Run extended sessions and save/reconnect interruption cases on supported
 platforms before treating this branch as release-ready.
 
