@@ -36,9 +36,9 @@ class NativeRosterDiskInspectionTest(unittest.TestCase):
         self.assertEqual(records[2]['quantity'], 4)
 
     def test_quest_misc_charges_preserve_following_item_alignment(self):
-        # Stock chip, repair book, scorpion tail and pump parts are MISC.
+        # Stock chip, repair book, scorpion tail, pump parts and rope are MISC.
         # proto_write_protoUpdateData writes flags AND charges for this type.
-        for pid in (55, 76, 92, 98):
+        for pid in (55, 76, 92, 98, 127):
             with self.subTest(pid=pid):
                 quest = object_record(101, pid, data=[0, -1])
                 medicine = object_record(102, 40)
