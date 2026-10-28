@@ -3,8 +3,11 @@
 The recovered chip reached the Vault 13 Overseer through player 2's native
 dialogue on 2026-10-28. All four survived. Durable SLOT10 passed independent
 native inspection and an identical fresh four-client load at 05:11 UTC.
-The party is level 5, gathered in the command center, with the mutant-lab
-mission accepted. Original SLOT05 remains byte-for-byte unchanged.
+At that milestone the party was level 5, gathered in the command center,
+with the mutant-lab mission accepted. The later verified SLOT02 retains the
+prepared party at full 67 HP, with full equipped pistols and earned points spent.
+Latest durable SLOT03 is after P4's Harold investigation in the Hub's Old Town,
+with all four alive and 25 caps remaining. Original SLOT05 remains byte-for-byte unchanged.
 
 Continuation started 2026-10-28 at 03:31 UTC on `multiplayer-four-player`,
 source HEAD `dc35e0b`. The controller uses four ordinary native processes and
@@ -200,8 +203,8 @@ The engine fix and reviewed co-op changes are now committed locally as
 Travel healed the host's remaining four lost HP without medicine. The next
 encounter entry reused the already cleared mountain map and the same dead
 scorpion; it added no combat, damage, XP or loot. All four are now at 61 HP
-with no poison. First Aid has not been used after training, so this continuation
-does not yet measure the value of raising it to 54%.
+with no poison. At this pre-delivery point, First Aid had not been used after
+training. The later preparation section records the actual healing attempts.
 
 
 ## Verified Vault 13 return and inner approach
@@ -270,7 +273,7 @@ directory and renamed atomically into the durable continuation directory.
 SLOT09 and the earlier fallbacks remain separate. A fresh SHA-256 manifest
 check confirms that original SLOT05 still matches the starting manifest.
 
-## Balance observations to carry forward
+## Balance observations at SLOT10, before preparation
 
 The retained scorpion is one inexpensive encounter, not a difficulty curve.
 The turn ledger records two shots by P1, two by P3 and one by P4; P2 only moved.
@@ -278,16 +281,93 @@ Usable attack AP and actual native rejection should be measured before changing
 enemy strength. The two discarded trials above are excluded from retained
 combat, resource and difficulty conclusions.
 
-Personal loaded ammunition matters even with 196 party rounds remaining.
-P4 has only two shots loaded, so normal reloading and sharing supplies are
-useful preparation before the next fight. First Aid at 54% has not yet been
-used; its healing and calendar cost remain unmeasured. Native use costs
-30 minutes and has per-character allowances. No balance multiplier, extra
+At SLOT10, personal loaded ammunition mattered even with 196 party rounds
+remaining. P4 had only two shots loaded, so normal reloading was the next
+preparation step. First Aid at 54% had not yet been used at that checkpoint;
+the next section records the actual reloading and healing outcomes. Native use
+costs 30 minutes and has per-character allowances. No balance multiplier, extra
 quest item or other tuning was applied.
 
 The new player labels and gathering cues were useful while arranging the party
 for exits and the elevator. The visited-door failure was a correctness problem.
 It provides no evidence for changing combat balance. Guest generic scenery
-use currently needs the working ordinary P1 host path. Root is separately
-validating a later feedback message, 'Ask P1 to use this object.' Main gameplay
-and SLOT10 remain pinned to the tested ac5249 binary above.
+use currently needs the working ordinary P1 host path. Feedback-only followup
+`090292f` passed a separate private four-client run. Explicit guest Use prints
+'Ask P1 to use this object.', Look remains
+distinct, and host Use still opens the gate for all four. The hint changes no
+authority counters or game state. Broad generic guest use remains deferred.
+Main gameplay and its saves remain pinned to the tested ac5249 binary above.
+
+
+## Preparing for the mutant-lab mission
+
+The 13 new skill points were spent through ordinary character sheets. P1 keeps
+Small Guns at 100% and raises First Aid from 54% to 67%. P2, P3 and P4 raise
+Small Guns from 88% to 100%, then spend the remaining seven points on their
+roles. Repair is now 73%, Science 66% and Speech 66%, respectively. No unspent
+points remain and no new perk was due at level 5.
+
+The level-up raised maximum HP from 61 to 67 without filling that new capacity.
+This was the source of the six missing HP, not retained combat damage; travel
+had already healed P1 fully to 61 before delivery. P1 first tried First Aid at
+54% on P4's six missing HP. The native attempt failed with no healing or XP.
+After spending the earned points, one ordinary
+67% attempt healed P4 for 2 HP and awarded P1 25 XP. Both uses cost the native
+30 game minutes. These two outcomes are too few to estimate a success rate.
+They do show the normal medic contribution and individual practice reward.
+
+All four pistols were reloaded by dragging each owner's JHP ammunition onto
+the equipped weapon in the native inventory UI. Equipped loads are now
+12/12/12/12, P2's spare remains at 6, and total ammunition stays 196. No caps,
+medicine or equipment were spent. The safe vault then accepted unanimous
+until-healed rest and restored all four to their level-5 maximum of 67 HP.
+SLOT02's clock is 7 hours, 4 minutes and about 32 seconds after SLOT10,
+including the hour spent on First Aid and ordinary elapsed time. The until-healed
+rest completed at its second three-hour healing boundary, six game hours.
+Both saves still show January 15, 2162.
+
+SLOT02 passed independent native save inspection and an identical fresh
+four-client load before atomic durable publication at 05:17 UTC. P1 now has
+14,005 XP; the others remain at 13,780/14,260/13,780. All four have 67 HP,
+zero poison and the same radiation and supplies. SLOT10 remains the fixed
+chip-handoff fallback.
+
+
+The established inner route uses type-8 elevator level 3, then the main hall
+past the library. The portal at tile 22898 leads into the eastern wing. Floor
+waypoints 24084, 24060 and 22060 lead to the Overseer at 21062, elevation 2.
+The return uses the same hall and elevator level 1. Gathering near 17695 and
+crossing exit grid 18095 carries the party back to V13ENT near 17090. Its
+world exits are around 24955 through 25562. Long cave movement requests were
+rejected for the distant guests; ordinary intermediate floor waypoints were
+used instead.
+
+
+## Hub investigation and verified SLOT03
+
+The party left the vault through the same ordinary elevator and exit grids,
+then traveled to the Hub without an encounter. A few finite BusyObject captures
+occurred around travel, followed by normal four-client convergence. There was
+no layout rejection or continuing stall. All four crossed HUBENT and HUBDWNTN
+through normal gathered map exits, then entered HUBOLDTN for the first time.
+Long movement requests sometimes returned native InvalidAction, reason 6;
+shorter floor waypoints around buildings succeeded. No source change was needed.
+
+P4 found Jake and Vance in the northern wing, then reached Harold's residence
+farther south. The host opened the ordinary door at 23140. P4 initiated the
+shared conversation with Harold at 22942, paid five of his seven caps, and
+heard the full mutant-expedition account. Harold described an old military base
+to the northwest, Richard Grey's leadership, a central plant and Grey falling
+into an acid bath. This provides an ordinary story lead for the mutant-lab
+mission. It did not reveal an exact route or award XP in this retained run.
+
+The party regrouped outside Harold's home. SLOT03 passed independent native
+inspection and an identical fresh four-client load before atomic publication
+at 05:43 UTC. The date is January 27, 2162. All four remain level 5 with 67 HP,
+no poison and no unspent points. XP stays 14,005/13,780/14,260/13,780. P3 has
+1 radiation; the others have none. Ammunition remains 196, with 12 rounds in
+each equipped pistol and 6 in P2's spare. P4's donation leaves personal caps
+8/8/7/2, total 25. No medicine or equipment was purchased or consumed.
+Native globals 32 and 579 changed from 0 to 1 since SLOT02; the chip, pump and
+completed delivery flags retain their verified values. SLOT10 and SLOT02
+remain independent fallbacks.
