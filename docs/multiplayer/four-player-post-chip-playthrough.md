@@ -6,14 +6,18 @@ native inspection and an identical fresh four-client load at 05:11 UTC.
 At that milestone the party was level 5, gathered in the command center,
 with the mutant-lab mission accepted. The later verified SLOT02 retains the
 prepared party at full 67 HP, with full equipped pistols and earned points spent.
-Latest durable SLOT03 is after P4's Harold investigation in the Hub's Old Town,
-with all four alive and 25 caps remaining. Original SLOT05 remains byte-for-byte unchanged.
+The later SLOT03 preserves P4's Harold investigation in the Hub's Old Town.
+The fixed SLOT04 preserves the Brotherhood joining quest. The final named
+checkpoint below is back in the Hub after retained fights and ordinary supply
+trading. All four remain alive at 67 HP, with 182 rounds and 88 caps. Original
+SLOT05 remains byte-for-byte unchanged.
 
 Continuation started 2026-10-28 at 03:31 UTC on `multiplayer-four-player`,
-source HEAD `dc35e0b`. The controller uses four ordinary native processes and
-copied binaries from `build-four-player/fallout-ce`. It does not rebuild the
-shared checkout. Scratch profiles, logs and controls are under
-`/var/tmp/fallout-post-chip-20261027`.
+source HEAD `dc35e0b`. The controller used four ordinary native processes,
+initially with copied binaries from `build-four-player/fallout-ce`. The gameplay
+controller did not rebuild the shared checkout. Scratch profiles, logs and
+controls were kept under `/var/tmp/fallout-post-chip-20261027` and removed
+after the final checkpoint was verified.
 
 The initial save is the preserved `SLOT05` in
 `runtimes/Fallout-CE-Four-Player-Playthrough/DATA/SAVEGAME`. All four Max Stone
@@ -22,19 +26,18 @@ Player 3 has 1 radiation. Player 2 owns the single water chip, PID 55.
 The pump is repaired, native global 31 is 2, chip global 30 is 1, and
 121 water days remain. The party has 201 rounds and no stimpaks.
 
-The goal is to deliver the chip to the Vault 13 Overseer with all four alive,
-then continue through ordinary campaign actions if time permits. No stat,
-RNG, reward or quest injection, forced map loading, or balance tuning is
-allowed. Native authenticated player commands and menus control gameplay.
-Every logical player command resolves its physical process with
-`session.process_for_id`. Isolated configuration disables TTS. The installed
-game files are only read; original voices, models, saves and the older dirty
-checkpoint are untouched.
+The goal was to deliver the chip to the Vault 13 Overseer with all four alive,
+then continue ordinary campaign actions while time remained. Gameplay used
+native authenticated commands and menus without stat, RNG, reward or quest
+injection, forced map loading, or balance tuning. Every logical player command
+resolved its physical process with `session.process_for_id`. Isolated
+configuration disabled TTS. Installed game files were only read; original
+voices, models, saves and the older dirty checkpoint were untouched.
 
-New milestones require native save inspection and a fresh four-client load.
-They will be published atomically in a separate durable continuation directory,
-leaving original SLOT05 unchanged. The authorized stop is 07:00 UTC, with
-wrapping beginning by 06:45 UTC.
+Published milestones passed native save inspection and a fresh four-client
+load before atomic publication in a separate continuation directory. Original
+SLOT05 was preserved. The authorized stop was 07:00 UTC, with wrapping planned
+by 06:45 UTC.
 
 ## Vault exit and verified surface save
 
@@ -371,3 +374,136 @@ each equipped pistol and 6 in P2's spare. P4's donation leaves personal caps
 Native globals 32 and 579 changed from 0 to 1 since SLOT02; the chip, pump and
 completed delivery flags retain their verified values. SLOT10 and SLOT02
 remain independent fallbacks.
+
+
+## Brotherhood lead and verified SLOT04
+
+P4 spoke with Mat among the Hub entrance caravans. Asking about the carts
+revealed the Brotherhood and Glow on the normal world map. The party gathered
+at the world exit, unanimously approved travel and selected the Brotherhood's
+ordinary map button.
+
+A guardsmen patrol interrupted the trip on DESERT2. Four patrol NPCs were
+neutral. A normal P4 greeting caused no hostility or resource change. All four
+players gathered at exit 22459 and approved travel again. No shots, damage,
+XP or supplies were involved in this encounter.
+
+The next arrival reached BROHDENT normally on all four clients. P4 approached
+Cabbot while the others gathered outside the fence. Cabbot refused general
+questions, then offered the ordinary joining quest. P4 accepted the task to
+visit the Ancient Order ruins and bring back proof. No bunker entry was forced.
+Native global 108 changes from 0 to 1. Globals 68, 74 and 76 also become 1,
+65 changes from 4 to 8, and 335 changes from 1 to 0 since SLOT03.
+
+SLOT04 passed independent native inspection and an identical fresh four-client
+load before atomic durable publication. Its native date is February 2, 2162.
+All four remain level 5, 67 HP, no poison and no unspent points. P3 still has
+1 radiation. XP is unchanged at 14,005/13,780/14,260/13,780. The four equipped
+pistols hold 12 rounds each, P2's spare holds 6, and ammunition totals 196.
+Caps remain 8/8/7/2, total 25, with no stimpaks. The Glow is the next joining
+objective, but radiation protection and supplies still need preparation.
+
+
+## Return-trip supplies and second retained scorpion
+
+Before returning to the Hub, P2 unloaded the spare pistol through its ordinary
+inventory context menu. Its six rounds went into P2's JHP reserve, conserving
+196 total rounds. Native player gifts pooled the empty spare, P1's spear and
+three unused knives with P4, who already owned a knife. The other three players
+also gave their caps to P4, making a 25-cap trading purse. Every player retains
+a loaded pistol and brass knuckles. These are ownership transfers, not extra
+items or supply injection.
+
+A fresh single radscorpion ambushed the return on MOUNTN1. The stable controller
+completed combat without interruption. P1 lost 6 HP, from 67 to 61, and nobody
+was poisoned. The native ledger records four P1 brass-knuckle attack attempts,
+one pistol shot each by P3 and P4, and one P2 movement. No teammate was hit.
+The scorpion died in the second player round. Native feedback awarded 110 base
+XP. Ammunition fell by exactly two rounds, from 196 to 194.
+
+This deficit was actual retained combat damage. One normal P1 First Aid use at
+67% healed 2 HP and awarded P1 25 practice XP. P1 then had 63/67 HP, with the
+other three at 67. The use costs the normal thirty game minutes. No medicine
+was used. This is a second inexpensive single-scorpion fight, still insufficient
+to establish a broader encounter difficulty curve. Its mixed melee and shooting
+AP use is a useful separate observation from the first five-shot fight.
+
+
+The next encounter contained four Lesser Mole Rats, confirmed by four corpse
+IDs and four kill messages. Travel had already healed P1's remaining four HP:
+world journal sequence 744 changes the party to 67/67/67/67, and sequences
+746 through 756 preserve those full pre-fight values. The first enemy hit then
+reduces P1 to 66. Post-fight HP is 66/50/54/67, a new total loss of 31 HP.
+No poison was applied. The only stray-hit substitution message names a Lesser
+Mole Rat in place of another Lesser Mole Rat; no player was hit by friendly fire.
+
+The turn ledger records four P1 shots and one sidestep, four P2 shots, three P3
+shots, and four P4 melee attempts plus one P4 shot. There were no journaled
+command rejections for these actions. Twelve rounds were spent, leaving 182.
+Native feedback awards 260 base XP for the four kills. No medicine was used.
+
+All four unanimously rested until healed on the cleared map and returned to
+67 HP. The duration is fifteen game hours, derived from the recorded deficits
+1/17/13/0 and unchanged native healing rates 3/4/3/3. The implementation heals
+once per three hours and stops when all are full, requiring five boundaries.
+A separate pre/post clock capture was not taken for this rest. Cleared maps
+therefore removed this between-fight HP attrition at a calendar cost. Future
+medicine and encounter comparisons should also include continuous hostile
+maps where safe rest is unavailable. No balance changes were made.
+
+
+## Final Hub supplies and verified named checkpoint
+
+P4's ordinary Mitch barter sold the empty spare pistol, spear and three unused
+knives for two stimpaks, one rope and 63 caps change. The native quote was
+450 offered against 450 requested: medicine and rope cost 387, plus 63 change.
+P4's original 25-cap purse therefore became 88. One knife was retained.
+No ammunition was sold. All four retain their pistols, brass knuckles and
+flares. P2 and P3 each received one stimpak through native player gifts. P2
+received the single rope. No radiation protection was acquired, so the Glow
+remains future work. No new field trip began after 06:30 UTC.
+
+The final location is safe HUBDWNTN elevation 0, February 9, 2162. P1 is on
+the south side of the general store at 19115; P2/P3/P4 are at
+16311/16310/16110. All four have 67 HP, no poison and no unspent points. P3
+retains 1 radiation. Final XP is 14,400/14,150/14,648/14,150. The later scorpion
+and four mole rats account for base gains 110+260; P3 receives 115+273.
+P1 also earned the 25 XP from the recorded post-scorpion First Aid.
+
+Individual ammunition totals are 37/49/60/36, sum 182. Equipped pistol loads
+are 8/12/12/12. P1's last inventory reload did not complete, so its actual
+8-round load is retained and reported. P2/P3 each have one stimpak, P2 has
+one rope, and P4 holds 88 caps, one knife and the retained food. All four keep
+two flares. Delivery global 101 remains 2, chip-taken 30 remains 1, pump 31
+remains 2, joining quest 108 is 1, global 113 is 0 and stored water reserve
+10 remains 109. The chip is absent from every inventory.
+
+The native save and independent decoder passed with Rope PID127. Its actual
+misc payload is [0,0], exactly eight zero bytes. P2's blob is 712 bytes: rope
+header offset 520, payload offset 604, end 612, then a 100-byte 10mm Pistol sibling,
+PID8. Full-tree decoding reaches byte 712 with no unexplained trailing data.
+Root committed the decoder and regression as `4cf4c4d`; all seven unit tests
+passed. A fresh four-client load reproduced the complete canonical actor and
+inventory snapshot identically.
+
+Only after that verification was the new directory published atomically:
+`/home/jwagner/Development/side_projects/fallout/runtimes/Fallout-CE-Four-Player-Continuation/checkpoints/2026-10-28-hub-supplies/DATA/SAVEGAME/SLOT04`.
+The fixed continuation SLOT04, SLOT10 and original SLOT05 were not replaced.
+Original SLOT05 still matches its initial SHA-256 manifest. The continuation
+README gives the retained canonical resume binary and concrete new-profile
+copy/menu instructions. The ac5249 binary is the historical gameplay test pin;
+canonical 090292f is the retained compatible resume build, SHA-256
+`3cbf59b3071d68f786ac5dd9eba562d1a77cc5ba133ac2d4d2933b5fa02785e5`.
+
+The requested milestone is complete: the water chip reached the Overseer with
+all four alive, followed by ordinary campaign investigation, joining-quest
+acceptance, retained combat and supply preparation. The mutant lab, Glow
+joining objective and late campaign remain incomplete. This run also does not
+establish mixed-party, four-human or remote-network acceptance. No tuning was
+performed. Owned processes and the private runtime were removed after publication;
+the persistent checkpoint retains small verification JSON summaries, the
+original SLOT05 manifest and a cleanup receipt. Copied journals, command logs,
+controller sources and other scratch evidence were removed. Native save bytes
+were unchanged by cleanup. The four native wrappers had reached their helper
+timeout, exit code 124, after the successful fresh-load check. All owned game
+processes, the controller and listening port 29884 are now closed.

@@ -723,15 +723,20 @@ the newly encountered Spear and Iguana-on-a-stick records; unknown prototypes
 remain errors. Its six existing inspection regressions pass.
 
 The subsequent [balance playthrough](four-player-balance-playthrough.md) recovered
-the water chip and repaired the Necropolis pump. The verified continuation is
-kept outside scratch at workspace-relative
-`runtimes/Fallout-CE-Four-Player-Continuation/DATA/SAVEGAME/SLOT10`. Player 2
-delivered the only chip to the Overseer, completed the report and accepted the
-mutant-lab mission. All four are alive at level 5. Independent native inspection
-and a fresh four-client load reproduced the complete actors and inventories.
-The recovered-chip SLOT05 in the original playthrough directory remains
-unchanged. [Post-chip notes](four-player-post-chip-playthrough.md) record the
-checkpoints, rewards, retained combat and remaining balance measurements.
+the water chip and repaired the Necropolis pump. Player 2 delivered the only
+chip to the Overseer, completed the report and accepted the mutant-lab mission.
+The fixed handoff fallback is workspace-relative
+`runtimes/Fallout-CE-Four-Player-Continuation/DATA/SAVEGAME/SLOT10`.
+
+The latest verified checkpoint is
+`runtimes/Fallout-CE-Four-Player-Continuation/checkpoints/2026-10-28-hub-supplies/DATA/SAVEGAME/SLOT04`.
+All four are level 5 with 67 HP in safe Hub downtown, with 182 rounds, two
+stimpaks, one rope and 88 caps. Harold's investigation and Cabbot's joining
+quest are recorded; the Glow still needs radiation preparation. Independent
+native inspection and a fresh four-client load reproduced the complete actors
+and inventories before publication. The recovered-chip SLOT05 and all fixed
+fallbacks remain unchanged. [Post-chip notes](four-player-post-chip-playthrough.md)
+record the checkpoints, rewards, retained combat and balance measurements.
 
 ## Native world corrections and feedback
 
@@ -759,6 +764,11 @@ authenticated guest command. Explicit guest Use displays "Ask P1 to use this
 object." Native four-client checks confirmed that Look remains distinct and
 host Use still opens the entry portal on every peer.
 
+The independent save inspector explicitly recognizes stock Rope PID127's flags
+and charges words. Its actual saved payload was `[0,0]`, followed by a 10mm
+pistol record with no alignment or trailing-byte error. All seven inspector tests
+pass. Unknown prototypes and malformed trees remain rejected.
+
 ## Remaining acceptance
 
 The initial checkpoint's travel/save collision with scenery ID 1521 is fixed by
@@ -766,9 +776,10 @@ native ID reconciliation. Three- and four-player travel followed by disk save/lo
 now passes without widening transient-helper exceptions or disabling strict
 script/identity checks.
 
-Four-player ordinary campaign completion is still open. Continue beyond the
-chip return into the mutant-lab storyline, companion recruitment, later reward
-flows and unclassified content scripts with all four players. Exercise further
+Four-player ordinary campaign completion is still open. Continue from the Hub
+with preparation for the Brotherhood ruins quest and the mutant-lab storyline.
+Companion recruitment, later reward flows and unclassified content scripts
+still need ordinary acceptance with all four players. Exercise further
 rest and interrupted save/reconnect cases. Check every peer's digest and rule
 counters across those boundaries. Balance conclusions still need mixed builds
 and responsive human play, beyond the four Max Stone characters under serial
