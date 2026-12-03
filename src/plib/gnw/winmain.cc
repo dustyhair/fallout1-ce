@@ -8,6 +8,7 @@
 #include <unistd.h>
 #endif
 
+#include "game/amutex.h"
 #include "game/main.h"
 #include "plib/gnw/gnw.h"
 #include "plib/gnw/svga.h"
@@ -21,25 +22,11 @@ namespace fallout {
 // 0x53A290
 bool GNW95_isActive = false;
 
-#if _WIN32
-// 0x53A294
-HANDLE GNW95_mutex = NULL;
-#endif
-
 // 0x6B0760
 char GNW95_title[256];
 
 int main(int argc, char* argv[])
 {
-    int rc;
-
-#if _WIN32
-    GNW95_mutex = CreateMutexA(0, TRUE, "GNW95MUTEX");
-    if (GetLastError() != ERROR_SUCCESS) {
-        return 0;
-    }
-#endif
-
 #if __APPLE__ && TARGET_OS_IOS
     SDL_SetHint(SDL_HINT_MOUSE_TOUCH_EVENTS, "0");
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
@@ -68,14 +55,16 @@ int main(int argc, char* argv[])
     chdir(SDL_AndroidGetExternalStoragePath());
 #endif
 
+    if (!autorun_mutex_create()) {
+        return 1;
+    }
+
     SDL_ShowCursor(SDL_DISABLE);
 
     GNW95_isActive = true;
-    rc = gnw_main(argc, argv);
+    int rc = gnw_main(argc, argv);
 
-#if _WIN32
-    CloseHandle(GNW95_mutex);
-#endif
+    autorun_mutex_destroy();
 
     return rc;
 }

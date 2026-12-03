@@ -7,7 +7,6 @@
 #include <cstdint>
 #include <cstring>
 #include <iomanip>
-#include <iconv.h>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -19,6 +18,10 @@
 #include "multiplayer/network_runtime.h"
 #include "plib/gnw/debug.h"
 #include "tts_audio.h"
+
+#if defined(FALLOUT_HAVE_SPEECHD) || defined(FALLOUT_HAVE_FFMPEG)
+#include <iconv.h>
+#endif
 
 #if defined(FALLOUT_HAVE_SPEECHD)
 #include <libspeechd.h>
@@ -141,6 +144,7 @@ static std::string convertToUtf8(const char* text)
         return {};
     }
 
+#if defined(FALLOUT_HAVE_SPEECHD) || defined(FALLOUT_HAVE_FFMPEG)
     if (tts_encoding.empty() || tts_encoding == "UTF-8" || tts_encoding == "utf-8") {
         return text;
     }
@@ -188,6 +192,9 @@ static std::string convertToUtf8(const char* text)
     iconv_close(converter);
     *outputCursor = '\0';
     return output.data();
+#else
+    return text;
+#endif
 }
 
 static bool isNameCharacter(unsigned char ch)

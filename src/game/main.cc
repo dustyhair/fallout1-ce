@@ -16,7 +16,6 @@
 
 #include "agent_control.h"
 #include "agent_journal.h"
-#include "game/amutex.h"
 #include "game/art.h"
 #include "game/credits.h"
 #include "game/cycle.h"
@@ -110,14 +109,8 @@ int gnw_main(int argc, char** argv)
         return 1;
     }
 
-    if (!autorun_mutex_create()) {
-        agentControlClose();
-        return 1;
-    }
-
     if (!main_init_system(argc, argv)) {
         agentControlClose();
-        autorun_mutex_destroy();
         return 1;
     }
 
@@ -127,7 +120,6 @@ int gnw_main(int argc, char** argv)
         agentControlStop();
         main_exit_system();
         agentControlClose();
-        autorun_mutex_destroy();
         return 1;
     }
 
@@ -143,7 +135,6 @@ int gnw_main(int argc, char** argv)
         agentControlStop();
         main_exit_system();
         agentControlClose();
-        autorun_mutex_destroy();
         return passed ? 0 : 1;
     }
 
@@ -277,7 +268,6 @@ int gnw_main(int argc, char** argv)
     main_exit_system();
 
     agentControlClose();
-    autorun_mutex_destroy();
 
     return 0;
 }
