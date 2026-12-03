@@ -182,7 +182,9 @@ def resume(session, slot_number=1):
         for player in pending:
             session.input(player, 'key space')
         time.sleep(0.5)
-    session.wait(lambda: converged(session), 'ordinary host Load Game and guest character-lobby resume')
+    # A guest can still be watching the native intro after the skip loop.
+    # Match the host's first-checkpoint readiness window.
+    session.wait(lambda: converged(session), 'ordinary host Load Game and guest character-lobby resume', timeout=180)
     session.wait_for_world_ready()
 
 

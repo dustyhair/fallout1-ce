@@ -2424,6 +2424,12 @@ static void op_radiation_inc(Program* program)
     int amount = programStackPopInteger(program);
     Object* object = static_cast<Object*>(programStackPopPointer(program));
 
+    // The authoritative world map keeps the departure map loaded while it
+    // advances time. The party is outside the Glow during overland travel.
+    if (map_data.field_34 == MAP_GLOWENT && multiplayer::networkWorldWorldMapTravelApproved()) {
+        return;
+    }
+
     if (object == NULL) {
         dbg_error(program, "radiation_inc", SCRIPT_ERROR_OBJECT_IS_NULL);
         return;

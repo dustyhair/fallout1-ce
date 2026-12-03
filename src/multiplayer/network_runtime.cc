@@ -10294,6 +10294,9 @@ bool networkRuntimeHandleLocalDoorUse(Object* target)
     if (!networkWorldActive() || target == nullptr || !obj_is_a_portal(target)) {
         return false;
     }
+    if (networkRuntimeHandleLocalSceneryTransition(target)) {
+        return true;
+    }
 
     std::optional<EntityId> targetId = networkWorldFindEntity(target);
     if (!targetId.has_value()) {
@@ -10322,18 +10325,19 @@ bool networkRuntimeHandleLocalSceneryTransition(Object* target)
     if (proto_ptr(target->pid, &proto) == -1 || proto == nullptr) {
         return false;
     }
-    // Generic use has no authenticated guest command. Keep replicas from
-    // entering the local native-use fallback.
-    if (launchOptions.mode == NetworkLaunchMode::Join
-        && proto->scenery.type == SCENERY_TYPE_GENERIC
-        && proto_action_can_use(target->pid)) {
-        char message[] = "Ask P1 to use this object.";
-        display_print(message);
-        return true;
+    // Let the door interaction run the native lock and access-code checks.
+    if (proto->scenery.type == SCENERY_TYPE_DOOR && obj_is_locked(target)) {
+        return false;
     }
-    if (proto->scenery.type != SCENERY_TYPE_STAIRS
-        && proto->scenery.type != SCENERY_TYPE_LADDER_UP
-        && proto->scenery.type != SCENERY_TYPE_LADDER_DOWN) {
+    if (!networkWorldIsSceneryTransition(target)) {
+        // Keep generic interactions without an authenticated command on the host.
+        if (launchOptions.mode == NetworkLaunchMode::Join
+            && proto->scenery.type == SCENERY_TYPE_GENERIC
+            && proto_action_can_use(target->pid)) {
+            char message[] = "Ask P1 to use this object.";
+            display_print(message);
+            return true;
+        }
         return false;
     }
     std::optional<EntityId> transitionId = networkWorldFindEntity(target);

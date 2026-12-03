@@ -98,6 +98,7 @@ bool networkWorldHasTheftAccess(const Object* actor);
 bool networkWorldIsLocalInventoryTransfer(Object* source, Object* destination);
 bool networkWorldIsLocalItemDrop(Object* source, Object* item);
 bool networkWorldItemUseInProgress();
+bool networkWorldIsSceneryTransition(const Object* target);
 bool networkWorldCaptureScriptedMapTransition(const MapTransition& transition);
 Object* networkWorldScriptedSceneryTransitionActor(Object* requestedActor);
 bool networkWorldRunSceneryTransitionTimer(Object* owner, int scriptId, int fixedParam);

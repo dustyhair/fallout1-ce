@@ -494,32 +494,68 @@ bool placePlayerRosterAtDestination(PlayerId leadingPlayer,
         return entry.playerId == leadingPlayer;
     });
     if (leader == roster->end()) return false;
-    // A world-map map load has already placed the host. Asking Fallout to
-    // place it again treats its own hex as blocked and shifts the spawn.
-    if ((!keepLeaderPosition
-            && obj_attempt_placement(leader->actor, tile, elevation, 0) == -1)
-        || (keepLeaderPosition
-            && (leader->actor->tile != tile || leader->actor->elevation != elevation))) {
+    if (keepLeaderPosition
+        && (leader->actor->tile != tile || leader->actor->elevation != elevation)) {
         return false;
     }
-    for (const PlayerActorSlot& slot : *roster) {
-        if (slot.playerId == leadingPlayer) continue;
-        if (obj_attempt_placement(slot.actor, tile, elevation, 2) == -1) return false;
+
+    // Recreated actors have temporary positions in the new map. Plan the
+    // whole arrival against map obstacles so those bodies cannot split it.
+    std::array<int, kMaximumTransitionPlayers> savedFlags {};
+    for (std::size_t index = 0; index < roster->size(); ++index) {
+        Object* actor = (*roster)[index].actor;
+        savedFlags[index] = actor->flags;
+        actor->flags |= OBJECT_NO_BLOCK;
     }
-    std::vector<PlayerTransitionPlacement> placements;
-    if (!capturePlayerPlacementRoster(placements)) return false;
-    for (const PlayerTransitionPlacement& placement : placements) {
-        if (placement.elevation != elevation) return false;
-    }
-    for (std::size_t index = 0; index < placements.size(); index++) {
-        for (std::size_t prior = 0; prior < index; prior++) {
-            if (placements[index].tile == placements[prior].tile
-                && placements[index].elevation == placements[prior].elevation) {
-                return false;
+    auto unblocked = [elevation](int candidate) {
+        return hexGridTileIsValid(candidate) && obj_blocking_at(nullptr, candidate, elevation) == nullptr;
+    };
+    constexpr int arrivalRadius = 6;
+    int anchor = tile;
+    if (!keepLeaderPosition && !unblocked(anchor)) {
+        anchor = -1;
+        for (int distance = 1; distance <= arrivalRadius && anchor == -1; ++distance) {
+            for (int direction = 0; direction < ROTATION_COUNT; ++direction) {
+                int candidate = tile_num_in_direction(tile, direction, distance);
+                if (unblocked(candidate)) {
+                    anchor = candidate;
+                    break;
+                }
             }
         }
     }
+
+    // Search outwards through traversable neighbors. Proximity alone can
+    // put a companion on the other side of a wall or a locked door.
+    std::array<int, kMaximumTransitionPlayers> destinations {};
+    std::size_t count = 0;
+    if (anchor != -1) {
+        destinations[count++] = anchor;
+        for (std::size_t current = 0; current < count && count < roster->size(); ++current) {
+            for (int direction = 0; direction < ROTATION_COUNT && count < roster->size(); ++direction) {
+                int candidate = tile_num_in_direction(destinations[current], direction, 1);
+                auto end = destinations.begin() + count;
+                if (unblocked(candidate) && std::find(destinations.begin(), end, candidate) == end) {
+                    destinations[count++] = candidate;
+                }
+            }
+        }
+    }
+    for (std::size_t index = 0; index < roster->size(); ++index) {
+        (*roster)[index].actor->flags = savedFlags[index];
+    }
+    if (count != roster->size()) return false;
+
+    std::size_t nextCompanion = 1;
     for (const PlayerActorSlot& slot : *roster) {
+        bool isLeader = slot.playerId == leadingPlayer;
+        if (!isLeader || !keepLeaderPosition) {
+            int destination = isLeader ? anchor : destinations[nextCompanion++];
+            Rect changed;
+            slot.actor->flags &= ~OBJECT_HIDDEN;
+            if (obj_move_to_tile(slot.actor, destination, elevation, &changed) == -1) return false;
+            if (elevation == map_elevation) tile_refresh_rect(&changed, elevation);
+        }
         if (obj_set_rotation(slot.actor, rotation, nullptr) == -1) return false;
     }
     return true;
@@ -641,6 +677,12 @@ constexpr int kJarvisCuredLocalVariable = 5;
 constexpr int kAntidotePid = 49;
 constexpr int kChildrenIndependentStairPid = 0x200015C;
 constexpr int kChildrenIndependentStairTile = 18900;
+constexpr int kGlowEntranceBeamPid = 0x2000237;
+constexpr int kGlowEntranceBeamTile = 21316;
+constexpr int kGlowSurfaceExitPid = 0x20001FD;
+constexpr int kGlowSurfaceExitTile = 13117;
+constexpr int kMilitaryBaseEntranceDoorPid = 0x20001C0;
+constexpr int kMilitaryBaseEntranceDoorTile = 21271;
 
 
 bool isExitGrid(const Object* object)
@@ -663,7 +705,17 @@ bool sceneryTransitionType(const Object* object, int& sceneryType)
     sceneryType = proto->scenery.type;
     return sceneryType == SCENERY_TYPE_STAIRS
         || sceneryType == SCENERY_TYPE_LADDER_UP
-        || sceneryType == SCENERY_TYPE_LADDER_DOWN;
+        || sceneryType == SCENERY_TYPE_LADDER_DOWN
+        || (sceneryType == SCENERY_TYPE_DOOR
+            && map_data.field_34 == MAP_MBENT
+            && object->elevation == 0
+            && object->pid == kMilitaryBaseEntranceDoorPid
+            && object->tile == kMilitaryBaseEntranceDoorTile)
+        || (sceneryType == SCENERY_TYPE_GENERIC && object->elevation == 0
+            && ((map_data.field_34 == MAP_GLOWENT
+                    && object->pid == kGlowEntranceBeamPid && object->tile == kGlowEntranceBeamTile)
+                || (map_data.field_34 == MAP_GLOW1
+                    && object->pid == kGlowSurfaceExitPid && object->tile == kGlowSurfaceExitTile)));
 }
 
 bool typedStairCanBeUsedIndependently(const Object* stair, int sourceMap)
@@ -3145,6 +3197,7 @@ public:
             || actingPlayer == nullptr
             || !capturePlayerPlacementRoster(previous)
             || !sceneryTransitionType(target, sceneryType)
+            || (sceneryType == SCENERY_TYPE_DOOR && obj_is_locked(target))
             || actor->elevation != target->elevation
             || tile_dist(actor->tile, target->tile) > 4
             || session.phase() != SessionPhase::Exploration) {
@@ -3160,9 +3213,11 @@ public:
             && !companionReady) {
             return execution;
         }
-        if (sceneryType == SCENERY_TYPE_STAIRS
-            && !companionReady
-            && !typedStairCanBeUsedIndependently(target, sourceMap)) {
+        if (!companionReady
+            && (sceneryType == SCENERY_TYPE_GENERIC
+                || sceneryType == SCENERY_TYPE_DOOR
+                || (sceneryType == SCENERY_TYPE_STAIRS
+                    && !typedStairCanBeUsedIndependently(target, sourceMap)))) {
             return execution;
         }
 
@@ -5650,6 +5705,12 @@ PlayerId networkWorldPendingRestProposer()
 void networkWorldClearRestProposal()
 {
     pendingRestProposal.reset();
+}
+
+bool networkWorldIsSceneryTransition(const Object* target)
+{
+    int sceneryType = -1;
+    return sceneryTransitionType(target, sceneryType);
 }
 
 bool networkWorldCaptureScriptedMapTransition(const MapTransition& transition)

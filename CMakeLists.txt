@@ -148,6 +148,7 @@ if (BUILD_TESTING AND NOT CMAKE_CROSSCOMPILING)
         "tests/agent_control_test.cc"
     )
     target_include_directories(fallout-agent-control-test PRIVATE src)
+    target_compile_definitions(fallout-agent-control-test PRIVATE SDL_MAIN_HANDLED)
     target_link_libraries(fallout-agent-control-test PRIVATE SDL2::SDL2)
     add_test(NAME agent-control COMMAND fallout-agent-control-test)
 
