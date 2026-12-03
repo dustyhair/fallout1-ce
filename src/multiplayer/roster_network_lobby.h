@@ -35,6 +35,7 @@ public:
     PlayerId localPlayerId() const { return _localPlayerId; }
     std::size_t playerCount() const { return _playerCount; }
     const CharacterCreationSheet* sheet(PlayerId playerId) const;
+    bool peerConnected(PlayerId playerId) const;
     bool startRequested() const { return _startRequested; }
     // Handoff is allowed only after the host's start broadcast.
     std::unique_ptr<Transport> takeTransport(PlayerId playerId);

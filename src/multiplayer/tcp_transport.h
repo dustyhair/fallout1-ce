@@ -75,6 +75,8 @@ struct TcpConnectResult {
     }
 };
 
+// Address of the interface used by the default IPv4 route, if available.
+std::string tcpLocalRouteAddress();
 TcpListenResult listenTcp(std::uint16_t port, std::uint32_t backlog = 2);
 TcpConnectResult connectTcp(const std::string& host,
     std::uint16_t port,

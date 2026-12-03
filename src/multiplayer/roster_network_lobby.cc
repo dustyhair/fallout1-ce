@@ -134,6 +134,13 @@ CharacterLobbyError RosterNetworkLobby::submitLocalSheet(const CharacterCreation
     return CharacterLobbyError::None;
 }
 
+bool RosterNetworkLobby::peerConnected(PlayerId playerId) const
+{
+    if (!contains(playerId)) return false;
+    const auto& transport = _peers[playerId.value - 1].transport;
+    return transport != nullptr && transport->isConnected();
+}
+
 const CharacterCreationSheet* RosterNetworkLobby::sheet(PlayerId playerId) const
 {
     if (!contains(playerId)) return nullptr;

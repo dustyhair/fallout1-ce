@@ -9059,6 +9059,25 @@ std::size_t networkRuntimePlayerCount()
     return configuredPlayers;
 }
 
+std::uint16_t networkRuntimeHostPort()
+{
+    return configuredPlayers > 2 ? rosterBootstrap.port() : bootstrap.port();
+}
+
+bool networkRuntimeLobbySeatConnected(PlayerId playerId)
+{
+    if (networkRuntimeMode() == NetworkLaunchMode::Disabled || networkRuntimeFailed()) return false;
+    if (networkRuntimeMode() == NetworkLaunchMode::Host) {
+        if (playerId == kHostPlayerId) return networkRuntimeHostPort() != 0;
+        if (configuredPlayers > 2) return rosterLobby.peerConnected(playerId);
+        return networkRuntimeConnected() && playerId == kGuestPlayerId;
+    }
+    if (!networkRuntimeConnected()) return false;
+    // The guest learns about other guests through canonical character sheets.
+    return playerId == kHostPlayerId || playerId == networkRuntimePresentedPlayerId()
+        || networkRuntimeSheet(playerId) != nullptr;
+}
+
 bool networkRuntimeSetPlayerCount(std::size_t playerCount)
 {
     if (playerCount < 2 || playerCount > kMaximumSessionPlayers || networkWorldActive()) return false;

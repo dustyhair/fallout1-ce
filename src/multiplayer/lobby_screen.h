@@ -10,7 +10,7 @@ enum class MultiplayerLobbyScreenResult {
     ResumeRecovery,
 };
 
-MultiplayerLobbyScreenResult multiplayerLobbyScreen();
+MultiplayerLobbyScreenResult multiplayerLobbyScreen(bool recoveryLoadFailed = false);
 
 } // namespace multiplayer
 } // namespace fallout

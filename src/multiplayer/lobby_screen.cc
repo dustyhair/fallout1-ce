@@ -18,6 +18,7 @@
 #include "game/select.h"
 #include "multiplayer/lobby_art.h"
 #include "multiplayer/network_runtime.h"
+#include "multiplayer/tcp_transport.h"
 #include "plib/color/color.h"
 #include "plib/gnw/button.h"
 #include "plib/gnw/gnw.h"
@@ -41,7 +42,13 @@ constexpr int kControlHitPaddingX = 2;
 constexpr int kControlHitPaddingY = 4;
 constexpr int kControlMouseEnterEventBase = 1200;
 constexpr int kControlMouseExitEventBase = 1300;
-constexpr int kJoinEndpointInputLength = 48;
+constexpr std::size_t kEndpointInputLimit = 96;
+constexpr int kCopyInvite = 1400;
+constexpr int kSelectNewGame = 1401;
+constexpr int kSelectResume = 1402;
+constexpr int kChatInput = 1403;
+constexpr int kChatUp = 1404;
+constexpr int kChatDown = 1405;
 constexpr int kChatTextLeft = 174;
 constexpr int kChatTextRight = 501;
 constexpr int kChatInputY = 431;
@@ -53,7 +60,6 @@ enum class LobbyOption {
     Join,
     ChooseCharacter,
     StartGame,
-    ResumeRecovery,
     Disconnect,
     Back,
     Count,
@@ -61,7 +67,7 @@ enum class LobbyOption {
 
 struct ControlDefinition {
     LobbyOption option;
-    const char* label;
+    int key;
     int centerX;
     int width;
 };
@@ -73,13 +79,12 @@ enum class ChatEntryResult {
 };
 
 constexpr std::array<ControlDefinition, static_cast<std::size_t>(LobbyOption::Count)> kControls = { {
-    { LobbyOption::Host, "HOST", 115, 38 },
-    { LobbyOption::Join, "JOIN", 161, 38 },
-    { LobbyOption::ChooseCharacter, "CHARACTER", 214, 48 },
-    { LobbyOption::StartGame, "START", 282, 48 },
-    { LobbyOption::ResumeRecovery, "RESUME", 342, 50 },
-    { LobbyOption::Disconnect, "DISCONNECT", 418, 50 },
-    { LobbyOption::Back, "BACK", 478, 38 },
+    { LobbyOption::Host, KEY_1, 115, 38 },
+    { LobbyOption::Join, KEY_2, 161, 38 },
+    { LobbyOption::ChooseCharacter, KEY_3, 214, 48 },
+    { LobbyOption::StartGame, KEY_4, 282, 48 },
+    { LobbyOption::Disconnect, KEY_6, 418, 50 },
+    { LobbyOption::Back, KEY_7, 478, 38 },
 } };
 
 constexpr int controlIndexAt(int x, int y)
@@ -103,7 +108,7 @@ static_assert(controlIndexAt(115, 267) == static_cast<int>(LobbyOption::Host));
 static_assert(controlIndexAt(161, 267) == static_cast<int>(LobbyOption::Join));
 static_assert(controlIndexAt(214, 267) == static_cast<int>(LobbyOption::ChooseCharacter));
 static_assert(controlIndexAt(282, 267) == static_cast<int>(LobbyOption::StartGame));
-static_assert(controlIndexAt(342, 267) == static_cast<int>(LobbyOption::ResumeRecovery));
+static_assert(controlIndexAt(342, 267) == -1);
 static_assert(controlIndexAt(418, 267) == static_cast<int>(LobbyOption::Disconnect));
 static_assert(controlIndexAt(478, 267) == static_cast<int>(LobbyOption::Back));
 
@@ -112,36 +117,22 @@ const CharacterCreationSheet* sheetForPlayer(PlayerId playerId)
     return networkRuntimeSheet(playerId);
 }
 
-std::string slotText(PlayerId playerId)
-{
-    const CharacterCreationSheet* sheet = sheetForPlayer(playerId);
-    if (sheet != nullptr) {
-        return networkRuntimePlayerName(playerId);
-    }
-    if (networkRuntimeConnected()) {
-        return "< UNASSIGNED >";
-    }
-    return "< OFFLINE >";
-}
+enum class SetupMode { None, Host, Join };
 
-std::string slotStatus(PlayerId playerId)
-{
-    if (sheetForPlayer(playerId) != nullptr) {
-        return "STATE: READY";
-    }
-    if (networkRuntimeConnected()) {
-        return "STATE: WAITING";
-    }
-    return "STATE: NO LINK";
-}
+struct LobbyView {
+    SetupMode setup = SetupMode::None;
+    std::string input;
+    std::size_t cursor = 0;
+    std::size_t playerCount = 2;
+    std::string lanAddress;
+    std::string recovery;
+    bool resume = false;
+    std::size_t chatOffset = 0;
+};
 
 std::string playerChatLabel(PlayerId playerId)
 {
-    const CharacterCreationSheet* sheet = sheetForPlayer(playerId);
-    if (sheet != nullptr && !sheet->name.empty()) {
-        return networkRuntimePlayerName(playerId);
-    }
-    return playerId == kHostPlayerId ? "HOST" : "GUEST";
+    return "0" + std::to_string(playerId.value) + " " + networkRuntimePlayerName(playerId);
 }
 
 std::string terminalStatus()
@@ -166,8 +157,8 @@ std::string terminalStatus()
 bool canStartGame()
 {
     return networkRuntimeMode() == NetworkLaunchMode::Host
-        && networkRuntimeLocalSheet() != nullptr
-        && networkRuntimePeerSheet() != nullptr
+        && networkRuntimeConnected()
+        && !networkRuntimeFailed()
         && networkRuntimeLobbyReady();
 }
 
@@ -175,15 +166,14 @@ bool controlEnabled(LobbyOption option)
 {
     switch (option) {
     case LobbyOption::ChooseCharacter:
-        return networkRuntimeConnected() && networkRuntimeLocalSheet() == nullptr;
+        return networkRuntimeConnected() && !networkRuntimeFailed() && networkRuntimeLocalSheet() == nullptr;
     case LobbyOption::StartGame:
         return canStartGame();
-    case LobbyOption::ResumeRecovery:
-        return canStartGame() && MultiplayerRecoverySaveExists();
     case LobbyOption::Disconnect:
         return networkRuntimeMode() != NetworkLaunchMode::Disabled;
     case LobbyOption::Host:
     case LobbyOption::Join:
+        return networkRuntimeMode() == NetworkLaunchMode::Disabled || networkRuntimeFailed();
     case LobbyOption::Back:
         return true;
     case LobbyOption::Count:
@@ -192,12 +182,22 @@ bool controlEnabled(LobbyOption option)
     return false;
 }
 
-bool choosePlayerCount(int x, int y)
+bool parseLobbyInvite(std::string endpoint, std::size_t& count, std::string& target)
 {
-    char count[3] = { static_cast<char>('0' + networkRuntimePlayerCount()), '\0' };
-    if (win_get_str(count, 1, "Total players (2 to 4):", x, y) != 0) return false;
-    return count[0] >= '2' && count[0] <= '4'
-        && networkRuntimeSetPlayerCount(static_cast<std::size_t>(count[0] - '0'));
+    // Plain endpoints still support the manually selected party size.
+    const auto separator = endpoint.find('#');
+    if (separator != std::string::npos) {
+        if (endpoint.size() != separator + 2 || endpoint.back() < '2'
+            || endpoint.back() > '0' + kMaximumSessionPlayers) return false;
+        count = endpoint.back() - '0';
+        endpoint.resize(separator);
+    }
+
+    std::string host;
+    std::uint16_t port;
+    if (!parseNetworkJoinEndpoint(endpoint, host, port)) return false;
+    target = std::move(endpoint);
+    return true;
 }
 
 int paletteColor(int red, int green, int blue)
@@ -231,30 +231,54 @@ void drawLamp(unsigned char* buffer, int centerX, int centerY, bool lit, bool gr
     }
 }
 
-void drawHardwareState(unsigned char* buffer, int highlightedOption)
+void drawHardwareState(unsigned char* buffer, int highlightedOption, const LobbyView& view)
 {
     for (const ControlDefinition& control : kControls) {
-        if (highlightedOption == static_cast<int>(control.option) && controlEnabled(control.option)) {
+        if (highlightedOption == static_cast<int>(control.option) && view.setup == SetupMode::None) {
             int left = control.centerX - control.width / 2;
-            lighten_buf(buffer + kLobbyWidth * 226 + left, control.width, 58, kLobbyWidth);
+            if (controlEnabled(control.option)) {
+                lighten_buf(buffer + kLobbyWidth * 226 + left, control.width, 58, kLobbyWidth);
+            }
             draw_box(buffer, kLobbyWidth, left, 224, left + control.width, 286, colorTable[32747]);
         }
     }
 
-    bool ready = networkRuntimeLocalSheet() != nullptr;
-    drawLamp(buffer, 330, 262, !ready, false);
+    if (view.setup != SetupMode::None || !canStartGame()) {
+        // The guard covers the red switch while the host cannot launch.
+        const int edge = paletteColor(17, 13, 8);
+        const int dark = paletteColor(8, 7, 5);
+        const int stripe = paletteColor(14, 11, 6);
+        for (int y = 236; y <= 283; ++y) {
+            for (int x = 264; x <= 299; ++x) {
+                buffer[y * kLobbyWidth + x] = (x + y) % 16 < 7 ? stripe : dark;
+            }
+        }
+        draw_box(buffer, kLobbyWidth, 264, 236, 299, 283, edge);
+        draw_line(buffer, kLobbyWidth, 274, 277, 289, 277, edge);
+    } else {
+        drawFilledCircle(buffer, 282, 269, 7, paletteColor(30, 7, 3));
+        drawFilledCircle(buffer, 281, 267, 3, paletteColor(31, 16, 7));
+    }
+
+    const auto mode = networkRuntimeMode();
+    const bool live = networkRuntimeConnected() && !networkRuntimeFailed();
+    const bool ready = live && networkRuntimeLocalSheet() != nullptr;
+    drawLamp(buffer, 114, 246, view.setup == SetupMode::Host
+        || (mode == NetworkLaunchMode::Host && !networkRuntimeFailed() && networkRuntimeHostPort() != 0), false);
+    drawLamp(buffer, 162, 246, view.setup == SetupMode::Join || (mode == NetworkLaunchMode::Join && !networkRuntimeFailed()), false);
+    drawLamp(buffer, 213, 246, live, ready);
+    drawLamp(buffer, 330, 262, live && !ready, false);
     drawLamp(buffer, 380, 262, ready, true);
+    buf_fill(buffer + 344 * kLobbyWidth + 128, 35, 95, kLobbyWidth, paletteColor(2, 4, 2));
+    drawLamp(buffer, 145, 375, live, true);
+    int oldFont = text_curr();
+    text_font(101);
+    text_to_buf(buffer + 389 * kLobbyWidth + 135, "LINK", 27, kLobbyWidth, paletteColor(29, 24, 10));
+    text_font(oldFont);
 
-    drawLamp(buffer, 143, 357,
-        networkRuntimeMode() == NetworkLaunchMode::Host && networkRuntimeConnected(),
-        false);
-    drawLamp(buffer, 143, 391,
-        networkRuntimeMode() == NetworkLaunchMode::Join && networkRuntimeConnected(),
-        true);
-
-    if (networkRuntimeConnected()) {
-        int needleX = networkRuntimeLobbyReady() ? 570 : 557;
-        int needleY = networkRuntimeLobbyReady() ? 255 : 246;
+    if (live) {
+        const int needleX = 563;
+        const int needleY = 248;
         draw_line(buffer, kLobbyWidth, 546, 274, needleX, needleY, paletteColor(26, 3, 2));
         draw_line(buffer, kLobbyWidth, 547, 274, needleX + 1, needleY, paletteColor(31, 5, 2));
     }
@@ -280,7 +304,7 @@ std::vector<std::string> wrappedChatLines(const std::deque<LobbyChatMessage>& me
     return lines;
 }
 
-void drawChatTerminal(unsigned char* buffer, const std::deque<LobbyChatMessage>& chatMessages)
+void drawChatTerminal(unsigned char* buffer, const std::deque<LobbyChatMessage>& chatMessages, std::size_t offset)
 {
     int green = colorTable[992];
     int dimGreen = colorTable[8804];
@@ -289,7 +313,9 @@ void drawChatTerminal(unsigned char* buffer, const std::deque<LobbyChatMessage>&
     text_font(101);
 
     std::vector<std::string> lines = wrappedChatLines(chatMessages);
-    std::size_t firstLine = lines.size() > kVisibleChatLines ? lines.size() - kVisibleChatLines : 0;
+    const auto maxOffset = lines.size() > kVisibleChatLines ? lines.size() - kVisibleChatLines : 0;
+    const auto firstLine = maxOffset - std::min(offset, maxOffset);
+    const auto lastLine = std::min(lines.size(), firstLine + kVisibleChatLines);
     int y = 348;
     if (lines.empty()) {
         text_to_buf(buffer + kLobbyWidth * y + kChatTextLeft,
@@ -298,7 +324,7 @@ void drawChatTerminal(unsigned char* buffer, const std::deque<LobbyChatMessage>&
             kLobbyWidth,
             dimGreen);
     } else {
-        for (std::size_t index = firstLine; index < lines.size(); index++) {
+        for (std::size_t index = firstLine; index < lastLine; index++) {
             text_to_buf(buffer + kLobbyWidth * y + kChatTextLeft,
                 lines[index].c_str(),
                 kChatTextRight - kChatTextLeft,
@@ -309,8 +335,8 @@ void drawChatTerminal(unsigned char* buffer, const std::deque<LobbyChatMessage>&
     }
 
     const char* prompt = networkRuntimeConnected()
-        ? "> PRESS ENTER TO TRANSMIT..."
-        : "> CONNECT TO OPEN CHANNEL";
+        ? "> TYPE A MESSAGE / ENTER TO SEND"
+        : "> CHAT OPENS AFTER CONNECTING";
     text_to_buf(buffer + kLobbyWidth * kChatInputY + kChatTextLeft,
         prompt,
         kChatTextRight - kChatTextLeft,
@@ -319,86 +345,155 @@ void drawChatTerminal(unsigned char* buffer, const std::deque<LobbyChatMessage>&
     text_font(oldFont);
 }
 
-std::string screenSignature(
-    const std::string& notice,
-    int highlightedOption,
-    const std::deque<LobbyChatMessage>& chatMessages)
+std::string seatStatus(PlayerId player)
+{
+    if (networkRuntimeSheet(player) != nullptr) return "READY";
+    if (networkRuntimeLobbySeatConnected(player)) return "CHOOSING";
+    return networkRuntimeMode() == NetworkLaunchMode::Join ? "AWAITING" : "EMPTY";
+}
+
+std::string inviteFor(const LobbyView& view)
+{
+    if (view.lanAddress.empty() || networkRuntimeHostPort() == 0) return {};
+    return view.lanAddress + ":" + std::to_string(networkRuntimeHostPort())
+        + "#" + std::to_string(networkRuntimePlayerCount());
+}
+
+std::string screenSignature(const std::string& notice, int highlightedOption,
+    const std::deque<LobbyChatMessage>& chatMessages, const LobbyView& view)
 {
     std::string signature = std::string(networkRuntimeStatus()) + "\n" + notice
-        + "\n" + std::to_string(highlightedOption);
+        + "\n" + std::to_string(highlightedOption)
+        + "\n" + std::to_string(networkRuntimePresentedPlayerId().value)
+        + "\n" + std::to_string(static_cast<int>(view.setup)) + "/" + view.input
+        + "/" + std::to_string(view.cursor) + "/" + std::to_string(view.playerCount)
+        + "/" + std::to_string(view.resume) + "/" + view.recovery + "/" + view.lanAddress
+        + "/" + std::to_string(view.chatOffset);
     for (std::uint32_t id = 1; id <= networkRuntimePlayerCount(); ++id) {
-        signature += "\n" + slotText(PlayerId { id });
+        const PlayerId player { id };
+        signature += "\n" + networkRuntimePlayerName(player) + "/" + seatStatus(player);
     }
-    for (const LobbyChatMessage& message : chatMessages) {
+    for (const auto& message : chatMessages) {
         signature += "\n" + std::to_string(message.playerId.value) + ":" + message.text;
     }
     return signature;
 }
 
-void drawLobby(int window,
-    const std::vector<unsigned char>& background,
-    const std::string& notice,
-    int highlightedOption,
-    const std::deque<LobbyChatMessage>& chatMessages)
+void drawLobby(int window, const std::vector<unsigned char>& background,
+    const std::string& notice, int highlightedOption,
+    const std::deque<LobbyChatMessage>& chatMessages, const LobbyView& view)
 {
-    unsigned char* buffer = win_get_buf(window);
-    buf_to_buf(const_cast<unsigned char*>(background.data()),
-        kLobbyWidth,
-        kLobbyHeight,
-        kLobbyWidth,
-        buffer,
-        kLobbyWidth);
-
-    const int green = colorTable[992];
-    const int brightGreen = colorTable[992];
-    const int dimGreen = colorTable[8804];
-
-    int oldFont = text_curr();
-    text_font(104);
-    const char* title = "MULTIPLAYER NETWORK";
-    int titleX = (kLobbyWidth - text_width(title)) / 2;
-    text_to_buf(buffer + kLobbyWidth * 24 + titleX,
-        title,
-        kLobbyWidth - titleX,
-        kLobbyWidth,
-        brightGreen);
-
-    draw_line(buffer, kLobbyWidth, 154, 57, 486, 57, dimGreen);
-    if (networkRuntimePlayerCount() == 2) draw_line(buffer, kLobbyWidth, 320, 68, 320, 142, dimGreen);
-
-    text_font(101);
-    if (networkRuntimePlayerCount() > 2) {
-        for (std::uint32_t id = 1; id <= networkRuntimePlayerCount(); ++id) {
-            const int y = 76 + static_cast<int>(id - 1) * 18;
-            std::string caption = std::to_string(id) + (id == 1 ? " HOST " : " ") + slotText(PlayerId { id });
-            const char* readiness = sheetForPlayer(PlayerId { id }) != nullptr ? "READY" : "WAITING";
-            text_to_buf(buffer + kLobbyWidth * y + 166, caption.c_str(), 238, kLobbyWidth, brightGreen);
-            text_to_buf(buffer + kLobbyWidth * y + 416, readiness, 68, kLobbyWidth, green);
+    auto* buffer = win_get_buf(window);
+    buf_to_buf(const_cast<unsigned char*>(background.data()), kLobbyWidth, kLobbyHeight,
+        kLobbyWidth, buffer, kLobbyWidth);
+    for (int y = 20; y < 206; ++y) {
+        for (int x = 149; x < 491; ++x) {
+            auto& pixel = buffer[y * kLobbyWidth + x];
+            pixel = intensityColorTable[pixel][107];
         }
-    } else {
-        std::string host = slotText(kHostPlayerId);
-        std::string guest = slotText(kGuestPlayerId);
-        std::string hostStatus = slotStatus(kHostPlayerId);
-        std::string guestStatus = slotStatus(kGuestPlayerId);
-        text_to_buf(buffer + kLobbyWidth * 76 + 166, "NODE 01 // HOST", 145, kLobbyWidth, green);
-        text_to_buf(buffer + kLobbyWidth * 100 + 166, host.c_str(), 145, kLobbyWidth, brightGreen);
-        text_to_buf(buffer + kLobbyWidth * 126 + 166, hostStatus.c_str(), 145, kLobbyWidth, green);
-        text_to_buf(buffer + kLobbyWidth * 76 + 334, "NODE 02 // GUEST", 145, kLobbyWidth, green);
-        text_to_buf(buffer + kLobbyWidth * 100 + 334, guest.c_str(), 145, kLobbyWidth, brightGreen);
-        text_to_buf(buffer + kLobbyWidth * 126 + 334, guestStatus.c_str(), 145, kLobbyWidth, green);
     }
+    const int green = paletteColor(22, 30, 13);
+    const int dim = paletteColor(15, 22, 10);
+    const int amber = paletteColor(30, 25, 12);
+    auto put = [&](const std::string& text, int x, int y, int width, int color) {
+        text_to_buf(buffer + kLobbyWidth * y + x, text.c_str(), width, kLobbyWidth, color);
+    };
+    const int oldFont = text_curr();
+    text_font(104);
+    const char* title = view.setup == SetupMode::Join ? "JOIN A GAME"
+        : view.setup == SetupMode::Host ? "HOST A GAME" : "MULTIPLAYER NETWORK";
+    const int titleX = (kLobbyWidth - text_width(title)) / 2;
+    put(title, titleX, 24, kLobbyWidth - titleX, green);
+    draw_line(buffer, kLobbyWidth, 154, 57, 486, 57, dim);
+    text_font(101);
 
-    draw_line(buffer, kLobbyWidth, 154, 151, 486, 151, dimGreen);
-    text_to_buf(buffer + kLobbyWidth * 162 + 166, "NETWORK LINK", 145, kLobbyWidth, brightGreen);
-    std::string status = terminalStatus();
-    text_to_buf(buffer + kLobbyWidth * 184 + 166, status.c_str(), 320, kLobbyWidth, green);
-    if (!notice.empty()) {
-        text_to_buf(buffer + kLobbyWidth * 204 + 166, notice.c_str(), 320, kLobbyWidth, brightGreen);
+    if (view.setup != SetupMode::None) {
+        const bool join = view.setup == SetupMode::Join;
+        put(join ? "HOST ADDRESS OR INVITE" : "HOST PORT", 165, 69, 320, green);
+        draw_box(buffer, kLobbyWidth, 163, 85, 479, 109, dim);
+        std::size_t first = 0;
+        while (text_width(view.input.substr(first, view.cursor - first).c_str()) > 292) ++first;
+        put(view.input.substr(first), 170, 92, 301, green);
+        const int cursorX = 170 + text_width(view.input.substr(first, view.cursor - first).c_str());
+        draw_line(buffer, kLobbyWidth, cursorX, 102, cursorX + 4, 102, green);
+        put("PARTY SIZE: " + std::to_string(view.playerCount) + "   UP/DOWN TO CHANGE", 165, 122, 320, dim);
+        put(join ? "JOIN / ENTER CONNECT     BACK / ESC CANCEL"
+                 : "HOST / ENTER LISTEN      BACK / ESC CANCEL",
+            165, 149, 320, green);
+        put(notice.empty() && join ? "PASTE AN INVITE WITH CTRL+V" : notice, 165, 175, 320, amber);
+    } else {
+        const auto mode = networkRuntimeMode();
+        const bool host = mode == NetworkLaunchMode::Host;
+        const auto local = networkRuntimePresentedPlayerId();
+        const auto count = networkRuntimePlayerCount();
+        unsigned ready = 0;
+        unsigned empty = 0;
+        unsigned choosing = 0;
+        for (std::uint32_t id = 1; id <= count; ++id) {
+            const PlayerId player { id };
+            const auto status = seatStatus(player);
+            const int y = 80 + (id - 1) * 17;
+            const bool you = player == local && mode != NetworkLaunchMode::Disabled
+                && networkRuntimeLobbySeatConnected(player);
+            if (you) buf_fill(buffer + y * kLobbyWidth + 156, 326, 13, kLobbyWidth, paletteColor(5, 8, 3));
+            put("0" + std::to_string(id), 165, y + 2, 23, dim);
+            put(status == "READY" ? networkRuntimePlayerName(player)
+                                  : status == "EMPTY" ? "OPEN SEAT" : "PLAYER " + std::to_string(id),
+                193, y + 2, 125, green);
+            std::string role = player == kHostPlayerId ? "HOST" : "GUEST";
+            if (you) role += " / YOU";
+            if (status != "EMPTY") put(role, 321, y + 2, 77, dim);
+            put(status, 402, y + 2, 80, status == "READY" ? green : status == "CHOOSING" ? amber : dim);
+            ready += status == "READY";
+            empty += status == "EMPTY";
+            choosing += status == "CHOOSING";
+        }
+        put("PARTY ROSTER", 165, 64, 140, dim);
+        const auto readyLabel = std::to_string(ready) + "/" + std::to_string(count) + " READY";
+        put(readyLabel, 480 - text_width(readyLabel.c_str()), 64, 100, dim);
+        draw_line(buffer, kLobbyWidth, 154, 151, 486, 151, dim);
+
+        std::string next;
+        if (networkRuntimeFailed()) next = terminalStatus();
+        else if (mode == NetworkLaunchMode::Disabled) next = "HOST A GAME OR JOIN A FRIEND";
+        else if (!networkRuntimeConnected()) next = host ? "WAITING FOR A PLAYER TO JOIN" : "CONNECTING TO HOST...";
+        else if (networkRuntimeLocalSheet() == nullptr) next = "CHOOSE YOUR CHARACTER";
+        else if (!host && networkRuntimeLobbyReady()) next = "WAITING FOR HOST TO START";
+        else if (canStartGame() && view.recovery.empty() && !view.resume) next = "PARTY READY. PRESS START.";
+        else if (host && !canStartGame()) {
+            if (choosing != 0) next = std::to_string(choosing) + " CHOOSING";
+            if (empty != 0) {
+                if (!next.empty()) next += " / ";
+                next += std::to_string(empty) + (empty == 1 ? " SEAT OPEN" : " SEATS OPEN");
+            }
+        }
+        if (canStartGame() && (view.resume || !view.recovery.empty())) {
+            buf_fill(buffer + 158 * kLobbyWidth + (view.resume ? 251 : 163),
+                view.resume ? 68 : 82, 15, kLobbyWidth, paletteColor(7, 12, 4));
+            put("NEW GAME [N]", 165, 161, 84, view.resume ? dim : green);
+            put("RESUME [R]", 253, 161, 84, view.resume ? green : dim);
+            put("START CONFIRMS", 364, 161, 116, dim);
+            put(view.resume ? (view.recovery.empty() ? "RECOVERY SAVE NOT AVAILABLE" : view.recovery)
+                            : "START A NEW CAMPAIGN",
+                165, 182, 320, green);
+        } else {
+            put(next.empty() ? terminalStatus() : next, 165, 161, 320, green);
+            if (host && !networkRuntimeFailed() && networkRuntimeHostPort() != 0) {
+                const auto invite = inviteFor(view);
+                if (!invite.empty()) {
+                    put("LAN " + invite, 165, 182, 252, dim);
+                    put("COPY [I]", 415, 182, 69, amber);
+                } else {
+                    put("PORT " + std::to_string(networkRuntimeHostPort())
+                            + " / " + std::to_string(count) + " PLAYERS", 165, 182, 320, dim);
+                }
+            }
+        }
+        if (!notice.empty()) put(notice, 165, 199, 320, amber);
     }
     text_font(oldFont);
-
-    drawHardwareState(buffer, highlightedOption);
-    drawChatTerminal(buffer, chatMessages);
+    drawHardwareState(buffer, highlightedOption, view);
+    drawChatTerminal(buffer, chatMessages, view.chatOffset);
     win_draw(window);
 }
 
@@ -413,7 +508,7 @@ int registerControlHotspot(int window, const ControlDefinition& control)
         kControlMouseEnterEventBase + optionIndex,
         kControlMouseExitEventBase + optionIndex,
         -1,
-        KEY_1 + optionIndex,
+        control.key,
         nullptr,
         nullptr,
         nullptr,
@@ -495,7 +590,7 @@ ChatEntryResult enterChatMessage(int window, std::deque<LobbyChatMessage>& messa
 
 } // namespace
 
-MultiplayerLobbyScreenResult multiplayerLobbyScreen()
+MultiplayerLobbyScreenResult multiplayerLobbyScreen(bool recoveryLoadFailed)
 {
     const int windowX = (screenGetWidth() - kLobbyWidth) / 2;
     const int windowY = (screenGetHeight() - kLobbyHeight) / 2;
@@ -529,9 +624,13 @@ MultiplayerLobbyScreenResult multiplayerLobbyScreen()
         registerControlHotspot(window, control);
     }
 
-    static char joinEndpoint[128] = "127.0.0.1:42424";
-    static char hostPort[7] = "42424";
-    std::string notice;
+    static std::string joinEndpoint;
+    static std::string hostPort = std::to_string(kDefaultMultiplayerPort);
+    LobbyView view;
+    if (networkRuntimeMode() == NetworkLaunchMode::Host) view.lanAddress = tcpLocalRouteAddress();
+    bool wasReady = false;
+    bool returningFromRecovery = recoveryLoadFailed;
+    std::string notice = recoveryLoadFailed ? "SAVE COULD NOT LOAD. PRESS START TO RETRY." : "";
     std::string drawnSignature;
     std::deque<LobbyChatMessage> chatMessages;
     int highlightedOption = -1;
@@ -554,10 +653,19 @@ MultiplayerLobbyScreenResult multiplayerLobbyScreen()
             break;
         }
 
-        std::string signature = screenSignature(notice, highlightedOption, chatMessages);
+        const bool ready = canStartGame();
+        if (ready && !wasReady) {
+            view.recovery = MultiplayerRecoverySaveSummary();
+            view.resume = returningFromRecovery || !view.recovery.empty();
+            returningFromRecovery = false;
+            highlightedOption = static_cast<int>(LobbyOption::StartGame);
+        }
+        wasReady = ready;
+
+        std::string signature = screenSignature(notice, highlightedOption, chatMessages, view);
         if (signature != drawnSignature) {
             drawnSignature = signature;
-            drawLobby(window, background, notice, highlightedOption, chatMessages);
+            drawLobby(window, background, notice, highlightedOption, chatMessages, view);
         }
 
         int keyCode = get_input();
@@ -566,6 +674,7 @@ MultiplayerLobbyScreenResult multiplayerLobbyScreen()
         int mouseY;
         mouseGetPositionInWindow(window, &mouseX, &mouseY);
         int mouseOption = controlIndexAt(mouseX, mouseY);
+        bool activatedControl = false;
         if ((mouseButtons & MOUSE_EVENT_LEFT_BUTTON_DOWN) != 0) {
             pressedOption = mouseOption;
         }
@@ -574,10 +683,24 @@ MultiplayerLobbyScreenResult multiplayerLobbyScreen()
                                   && keyCode < kControlMouseEnterEventBase + static_cast<int>(LobbyOption::Count))
                 || (keyCode >= kControlMouseExitEventBase
                     && keyCode < kControlMouseExitEventBase + static_cast<int>(LobbyOption::Count));
-            if ((keyCode == -1 || hoverEvent)
+            if ((keyCode == -1 || keyCode == -2 || hoverEvent)
                 && pressedOption != -1
                 && pressedOption == mouseOption) {
-                keyCode = KEY_1 + pressedOption;
+                keyCode = kControls[pressedOption].key;
+            }
+            activatedControl = pressedOption != -1 && pressedOption == mouseOption;
+            if ((keyCode == -1 || keyCode == -2) && mouseOption == -1 && view.setup == SetupMode::None) {
+                if (mouseY >= 155 && mouseY < 177 && ready && (view.resume || !view.recovery.empty())) {
+                    if (mouseX >= 163 && mouseX < 246) keyCode = kSelectNewGame;
+                    if (mouseX >= 250 && mouseX < 324) keyCode = kSelectResume;
+                } else if (mouseY >= 179 && mouseY < 196 && mouseX >= 414 && mouseX < 485
+                    && (!ready || (view.recovery.empty() && !view.resume))) {
+                    keyCode = kCopyInvite;
+                } else if (mouseY >= 423 && mouseY < 445 && mouseX >= kChatTextLeft && mouseX <= 516) {
+                    keyCode = kChatInput;
+                } else if (mouseX >= 503 && mouseX <= 518 && mouseY >= 344 && mouseY < 423) {
+                    keyCode = mouseY < 382 ? kChatUp : kChatDown;
+                }
             }
             pressedOption = -1;
         }
@@ -591,60 +714,101 @@ MultiplayerLobbyScreenResult multiplayerLobbyScreen()
                 highlightedOption = -1;
             }
             keyCode = -1;
-        } else if (keyCode == KEY_ARROW_RIGHT || keyCode == KEY_ARROW_DOWN || keyCode == KEY_TAB) {
-            highlightedOption = (highlightedOption + 1) % static_cast<int>(LobbyOption::Count);
-            keyCode = -1;
-        } else if (keyCode == KEY_ARROW_LEFT || keyCode == KEY_ARROW_UP) {
-            highlightedOption = highlightedOption <= 0
-                ? static_cast<int>(LobbyOption::Count) - 1
-                : highlightedOption - 1;
+        }
+
+        if (view.setup != SetupMode::None) {
+            const bool host = view.setup == SetupMode::Host;
+            if (keyCode == KEY_ESCAPE || (activatedControl && keyCode == KEY_7)) {
+                view.setup = SetupMode::None;
+                notice.clear();
+            } else if (keyCode == KEY_RETURN || (activatedControl
+                           && keyCode == (host ? KEY_1 : KEY_2))) {
+                std::size_t playerCount = view.playerCount;
+                std::uint16_t port = kDefaultMultiplayerPort;
+                std::string target;
+                const bool valid = host
+                    ? !view.input.empty() && parseNetworkJoinEndpoint("127.0.0.1:" + view.input, target, port)
+                    : parseLobbyInvite(view.input, playerCount, target);
+                if (!valid) {
+                    notice = host ? "ENTER A PORT FROM 1 TO 65535" : "CHECK THE ADDRESS OR INVITE";
+                } else {
+                    if (host) hostPort = view.input;
+                    else joinEndpoint = view.input;
+                    const bool started = networkRuntimeSetPlayerCount(playerCount)
+                        && (host ? networkRuntimeHost(port) : networkRuntimeJoin(target.c_str()));
+                    if (started) {
+                        view.setup = SetupMode::None;
+                        view.lanAddress = host ? tcpLocalRouteAddress() : std::string {};
+                        chatMessages.clear();
+                        view.chatOffset = 0;
+                        notice.clear();
+                    } else {
+                        notice = terminalStatus();
+                    }
+                }
+            } else if (keyCode == KEY_ARROW_UP || keyCode == KEY_ARROW_DOWN) {
+                const auto count = static_cast<int>(view.playerCount) + (keyCode == KEY_ARROW_UP ? 1 : -1);
+                view.playerCount = std::clamp(count, 2, static_cast<int>(kMaximumSessionPlayers));
+            } else if (keyCode == KEY_CTRL_V) {
+                char* clipboard = SDL_GetClipboardText();
+                if (clipboard != nullptr) {
+                    const std::string pasted = trimmedChatText(clipboard);
+                    SDL_free(clipboard);
+                    if (pasted.size() <= kEndpointInputLimit
+                        && std::all_of(pasted.begin(), pasted.end(), [](unsigned char ch) { return ch >= 33 && ch <= 126; })) {
+                        view.input = pasted;
+                        view.cursor = view.input.size();
+                    }
+                }
+            } else if (keyCode == KEY_HOME) view.cursor = 0;
+            else if (keyCode == KEY_END) view.cursor = view.input.size();
+            else if (keyCode == KEY_ARROW_LEFT && view.cursor > 0) --view.cursor;
+            else if (keyCode == KEY_ARROW_RIGHT && view.cursor < view.input.size()) ++view.cursor;
+            else if (keyCode == KEY_BACKSPACE && view.cursor > 0) view.input.erase(--view.cursor, 1);
+            else if (keyCode == KEY_DELETE && view.cursor < view.input.size()) view.input.erase(view.cursor, 1);
+            else if (!activatedControl && keyCode >= 33 && keyCode <= 126 && view.input.size() < kEndpointInputLimit) {
+                view.input.insert(view.cursor++, 1, static_cast<char>(keyCode));
+            }
+            renderPresent();
+            sharedFpsLimiter.throttle();
+            continue;
+        }
+
+        if (keyCode == KEY_ARROW_RIGHT || keyCode == KEY_ARROW_DOWN || keyCode == KEY_TAB
+            || keyCode == KEY_ARROW_LEFT || keyCode == KEY_ARROW_UP) {
+            const int size = static_cast<int>(kControls.size());
+            const int step = keyCode == KEY_ARROW_LEFT || keyCode == KEY_ARROW_UP ? -1 : 1;
+            int next = highlightedOption < 0 ? (step > 0 ? size - 1 : 0) : highlightedOption;
+            do {
+                next = (next + step + size) % size;
+            } while (!controlEnabled(kControls[next].option));
+            highlightedOption = next;
             keyCode = -1;
         } else if (keyCode == KEY_SPACE && highlightedOption != -1) {
-            keyCode = KEY_1 + highlightedOption;
+            keyCode = kControls[highlightedOption].key;
         }
 
         switch (keyCode) {
         case KEY_1:
         case KEY_UPPERCASE_H:
         case KEY_LOWERCASE_H:
-            notice.clear();
-            if (win_get_str(hostPort,
-                    sizeof(hostPort) - 2,
-                    "Enter host port:",
-                    windowX + 220,
-                    windowY + 170)
-                == 0) {
-                std::string address;
-                std::uint16_t port;
-                if (!parseNetworkJoinEndpoint(std::string("127.0.0.1:") + hostPort, address, port)) {
-                    notice = "ENTER A PORT BETWEEN 1 AND 65535.";
-                } else if (!choosePlayerCount(windowX + 180, windowY + 170)) {
-                    notice = "CHOOSE TWO, THREE OR FOUR PLAYERS.";
-                } else if (!networkRuntimeHost(port)) {
-                    notice = "COULD NOT OPEN THE HOST PORT.";
-                } else {
-                    chatMessages.clear();
-                }
+            if (controlEnabled(LobbyOption::Host)) {
+                view.setup = SetupMode::Host;
+                view.input = hostPort;
+                view.cursor = view.input.size();
+                view.playerCount = networkRuntimePlayerCount();
+                notice.clear();
             }
             break;
         case KEY_2:
         case KEY_UPPERCASE_J:
         case KEY_LOWERCASE_J:
-            notice.clear();
-            if (win_get_str(joinEndpoint,
-                    kJoinEndpointInputLength,
-                    "Enter host address (address:port):",
-                    windowX + 80,
-                    windowY + 170)
-                    == 0
-                && joinEndpoint[0] != '\0') {
-                if (!choosePlayerCount(windowX + 180, windowY + 170)) {
-                    notice = "CHOOSE THE SAME PLAYER COUNT AS THE HOST.";
-                } else if (!networkRuntimeJoin(joinEndpoint)) {
-                    notice = "CHECK THE HOST ADDRESS AND TRY AGAIN.";
-                } else {
-                    chatMessages.clear();
-                }
+            if (controlEnabled(LobbyOption::Join)) {
+                view.setup = SetupMode::Join;
+                view.input = joinEndpoint;
+                view.cursor = view.input.size();
+                view.playerCount = networkRuntimePlayerCount();
+                notice.clear();
             }
             break;
         case KEY_3:
@@ -669,25 +833,48 @@ MultiplayerLobbyScreenResult multiplayerLobbyScreen()
         case KEY_4:
         case KEY_UPPERCASE_S:
         case KEY_LOWERCASE_S:
-            if (canStartGame() && networkRuntimeRequestStart()) {
+            if (!canStartGame()) {
+                notice = networkRuntimeMode() == NetworkLaunchMode::Join
+                    ? "WAITING FOR HOST TO START" : "THE PARTY IS NOT READY";
+            } else if (view.resume && MultiplayerRecoverySaveSummary().empty()) {
+                notice = "RECOVERY UNAVAILABLE. CHECK SAVE AND RETRY.";
+            } else if (view.resume) {
+                // The main loop loads the save before committing the party to launch.
+                result = MultiplayerLobbyScreenResult::ResumeRecovery;
+                done = true;
+            } else if (networkRuntimeRequestStart()) {
                 result = MultiplayerLobbyScreenResult::StartGame;
                 done = true;
-            } else if (networkRuntimeMode() == NetworkLaunchMode::Join) {
-                notice = "WAITING FOR THE HOST TO START THE GAME.";
             } else {
-                notice = "BOTH PLAYERS MUST CHOOSE A CHARACTER.";
+                notice = terminalStatus();
             }
             break;
+        case kSelectNewGame:
+        case KEY_UPPERCASE_N:
+        case KEY_LOWERCASE_N:
+            if (ready && (view.resume || !view.recovery.empty())) {
+                view.resume = false;
+                notice.clear();
+            }
+            break;
+        case kSelectResume:
         case KEY_5:
         case KEY_UPPERCASE_R:
         case KEY_LOWERCASE_R:
-            if (!MultiplayerRecoverySaveExists()) {
-                notice = "NO VALID RECOVERY SAVE IS AVAILABLE.";
-            } else if (canStartGame() && networkRuntimeRequestStart()) {
-                result = MultiplayerLobbyScreenResult::ResumeRecovery;
-                done = true;
-            } else {
-                notice = "BOTH PLAYERS MUST BE READY TO RESUME.";
+            if (ready && (view.resume || !view.recovery.empty())) {
+                view.resume = true;
+                notice.clear();
+            }
+            break;
+        case kCopyInvite:
+        case KEY_UPPERCASE_I:
+        case KEY_LOWERCASE_I:
+            if (networkRuntimeMode() == NetworkLaunchMode::Host && !networkRuntimeFailed()) {
+                const auto invite = inviteFor(view);
+                if (!invite.empty()) {
+                    notice = SDL_SetClipboardText(invite.c_str()) == 0
+                        ? "LAN INVITE COPIED" : "COULD NOT COPY THE INVITE";
+                }
             }
             break;
         case KEY_6:
@@ -695,6 +882,7 @@ MultiplayerLobbyScreenResult multiplayerLobbyScreen()
         case KEY_LOWERCASE_D:
             networkRuntimeDisconnect();
             chatMessages.clear();
+            view.chatOffset = 0;
             notice.clear();
             break;
         case KEY_7:
@@ -703,12 +891,27 @@ MultiplayerLobbyScreenResult multiplayerLobbyScreen()
         case KEY_ESCAPE:
             done = true;
             break;
+        case kChatUp:
+        case KEY_PAGE_UP: {
+            const int oldFont = text_curr();
+            text_font(101);
+            const auto lines = wrappedChatLines(chatMessages).size();
+            text_font(oldFont);
+            if (lines > view.chatOffset + kVisibleChatLines) ++view.chatOffset;
+            break;
+        }
+        case kChatDown:
+        case KEY_PAGE_DOWN:
+            if (view.chatOffset > 0) --view.chatOffset;
+            break;
+        case kChatInput:
         case KEY_RETURN:
             if (!networkRuntimeConnected()) {
                 notice = "CONNECT BEFORE USING CHAT.";
             } else {
                 ChatEntryResult chatResult = enterChatMessage(window, chatMessages);
                 notice = chatResult == ChatEntryResult::Failed ? "MESSAGE NOT SENT." : "";
+                if (chatResult == ChatEntryResult::Sent) view.chatOffset = 0;
             }
             drawnSignature.clear();
             break;

@@ -3464,7 +3464,7 @@ static bool LoadMultiplayerSidecar()
     return true;
 }
 
-bool MultiplayerRecoverySaveExists()
+static bool InspectMultiplayerRecoverySave(std::string* summary)
 {
     if (!config_get_string(&game_config, GAME_CONFIG_SYSTEM_KEY,
             GAME_CONFIG_MASTER_PATCHES_KEY, &patches)) {
@@ -3488,8 +3488,49 @@ bool MultiplayerRecoverySaveExists()
         present = decoded && DigestSaveDat(digest)
             && decoded.sidecar.saveDatDigest == digest;
     }
+    if (present && summary != nullptr) {
+        present = multiplayer::validateNativeMultiplayerSave(decoded.sidecar,
+                      multiplayer::networkRuntimePlayerCount())
+            == multiplayer::MultiplayerSaveError::None;
+        if (present) {
+            constexpr int slot = 9;
+            LoadSaveSlotData prior = LSData[slot];
+            int priorError = ls_error_code;
+            char path[COMPAT_MAX_PATH];
+            SaveDirectoryPath(path, true, true);
+            strcat(path, "SAVE.DAT");
+            DB_FILE* priorFile = flptr;
+            flptr = db_fopen(path, "rb");
+            present = flptr != nullptr && LoadHeader(slot) == 0;
+            if (flptr != nullptr) db_fclose(flptr);
+            flptr = priorFile;
+            if (present) {
+                const auto& header = LSData[slot];
+                char caption[80];
+                // The native header writes day before month; LoadHeader puts
+                // those two fields into the historical members in reverse order.
+                snprintf(caption, sizeof(caption), "%.16s / SAVED %04d-%02d-%02d",
+                    header.fileName, header.fileYear, header.fileDay, header.fileMonth);
+                *summary = caption;
+            }
+            LSData[slot] = prior;
+            ls_error_code = priorError;
+        }
+    }
     recovery_slot_active = priorRecovery;
     return present;
+}
+
+bool MultiplayerRecoverySaveExists()
+{
+    return InspectMultiplayerRecoverySave(nullptr);
+}
+
+std::string MultiplayerRecoverySaveSummary()
+{
+    std::string summary;
+    InspectMultiplayerRecoverySave(&summary);
+    return summary;
 }
 
 static bool SaveMultiplayerGameToDirectory(bool recovery, int slot)

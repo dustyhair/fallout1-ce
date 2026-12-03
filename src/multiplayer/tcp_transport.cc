@@ -680,6 +680,28 @@ void TcpListener::close()
     }
 }
 
+std::string tcpLocalRouteAddress()
+{
+    if (!initializeSocketApi()) return {};
+    SocketHandle socket = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (socket == kInvalidSocket) return {};
+
+    // UDP connect selects a local route without transmitting any packets.
+    sockaddr_in route {};
+    route.sin_family = AF_INET;
+    route.sin_port = htons(9);
+    route.sin_addr.s_addr = htonl(0xC0000201); // 192.0.2.1, TEST-NET-1.
+    sockaddr_in local {};
+    socklen_t size = sizeof(local);
+    char address[INET_ADDRSTRLEN] {};
+    if (::connect(socket, reinterpret_cast<const sockaddr*>(&route), sizeof(route)) == 0
+        && getsockname(socket, reinterpret_cast<sockaddr*>(&local), &size) == 0) {
+        inet_ntop(AF_INET, &local.sin_addr, address, sizeof(address));
+    }
+    closeSocket(socket);
+    return address;
+}
+
 TcpListenResult listenTcp(std::uint16_t port, std::uint32_t backlog)
 {
     TcpListenResult result;

@@ -1,6 +1,8 @@
 #ifndef FALLOUT_GAME_LOADSAVE_H_
 #define FALLOUT_GAME_LOADSAVE_H_
 
+#include <string>
+
 #include "game/art.h"
 #include "game/message.h"
 #include "plib/db/db.h"
@@ -24,6 +26,8 @@ void ResetLoadSave();
 int SaveGame(int mode);
 int LoadGame(int mode);
 bool MultiplayerRecoverySaveExists();
+// Empty when the recovery checkpoint is invalid or for a different party size.
+std::string MultiplayerRecoverySaveSummary();
 bool SaveMultiplayerRecoveryGame();
 bool LoadMultiplayerRecoveryGame();
 bool SaveMultiplayerGameSlot(int slot);

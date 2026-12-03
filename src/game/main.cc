@@ -65,7 +65,7 @@ static int main_loadgame_new();
 static void main_unload_new();
 static void main_game_loop();
 static void main_start_selected_game();
-static void main_resume_multiplayer_recovery();
+static bool main_resume_multiplayer_recovery();
 static bool main_selfrun_init();
 static void main_selfrun_exit();
 static void main_selfrun_record();
@@ -180,12 +180,17 @@ int gnw_main(int argc, char** argv)
             case MAIN_MENU_MULTIPLAYER: {
                 main_menu_hide(true);
                 main_menu_destroy();
-                multiplayer::MultiplayerLobbyScreenResult lobbyResult = multiplayer::multiplayerLobbyScreen();
-                if (lobbyResult == multiplayer::MultiplayerLobbyScreenResult::StartGame) {
-                    main_start_selected_game();
-                } else if (lobbyResult == multiplayer::MultiplayerLobbyScreenResult::ResumeRecovery) {
-                    main_resume_multiplayer_recovery();
-                }
+                bool retryRecovery = false;
+                do {
+                    const auto lobbyResult = multiplayer::multiplayerLobbyScreen(retryRecovery);
+                    retryRecovery = false;
+                    if (lobbyResult == multiplayer::MultiplayerLobbyScreenResult::StartGame) {
+                        main_start_selected_game();
+                    } else if (lobbyResult == multiplayer::MultiplayerLobbyScreenResult::ResumeRecovery) {
+                        retryRecovery = main_resume_multiplayer_recovery();
+                        if (retryRecovery) gsound_background_play_level_music("07desert", 11);
+                    }
+                } while (retryRecovery && game_user_wants_to_quit == 0);
                 main_menu_create();
                 break;
             }
@@ -294,7 +299,7 @@ static void main_start_selected_game()
     }
 }
 
-static void main_resume_multiplayer_recovery()
+static bool main_resume_multiplayer_recovery()
 {
     int win = win_add(0, 0, screenGetWidth(), screenGetHeight(), colorTable[0],
         WINDOW_MODAL | WINDOW_MOVE_ON_TOP);
@@ -304,7 +309,7 @@ static void main_resume_multiplayer_recovery()
     palette_fade_to(cmap);
 
     bool loaded = LoadMultiplayerRecoveryGame();
-    if (loaded && multiplayer::networkRuntimeEnterWorld()) {
+    if (loaded && multiplayer::networkRuntimeRequestStart() && multiplayer::networkRuntimeEnterWorld()) {
         if (win != -1) {
             win_delete(win);
             win = -1;
@@ -312,13 +317,16 @@ static void main_resume_multiplayer_recovery()
         main_game_loop();
     } else {
         debug_printf("\n ** Error restoring multiplayer recovery save! **\n");
-        multiplayer::networkRuntimeDisconnect();
+        // Loading before broadcasting lets the host retry a failed native load
+        // with the original lobby transports and character sheets intact.
+        if (loaded) multiplayer::networkRuntimeDisconnect();
     }
 
     palette_fade_to(white_palette);
     if (win != -1) win_delete(win);
     main_unload_new();
     main_reset_system();
+    return !loaded;
 }
 
 // 0x4728CC

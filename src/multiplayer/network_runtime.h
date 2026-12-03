@@ -25,6 +25,8 @@ bool networkRuntimeJoin(const char* endpoint);
 void networkRuntimeDisconnect();
 NetworkLaunchMode networkRuntimeMode();
 std::size_t networkRuntimePlayerCount();
+std::uint16_t networkRuntimeHostPort();
+bool networkRuntimeLobbySeatConnected(PlayerId playerId);
 bool networkRuntimeSetPlayerCount(std::size_t playerCount);
 const CharacterCreationSheet* networkRuntimeSheet(PlayerId playerId);
 std::string networkRuntimePlayerName(PlayerId playerId);
